@@ -53,6 +53,7 @@ __all__ = [
     "seq_to_scene",
     "scene3_sequence",
     "scene3_sequence_for_intent",
+    "scene3_axial_throughput",
     "validate",
     "load",
     "save",
@@ -118,17 +119,40 @@ def seq_to_scene(seq: dict | str) -> str:
     return _native.seq_to_scene(seq_json)
 
 
-def scene3_sequence(scene: Any, source_id: int, detector_id: int, revision: int = 0) -> dict:
+def scene3_sequence(
+    scene: Any,
+    source_id: int,
+    detector_id: int,
+    revision: int = 0,
+    lambda_um: float | None = None,
+) -> dict:
     """The ``oc-seq3`` axial-ray sequence prescription of a 3D scene.
 
     Traces the axial ray of ``source_id`` through the scene (v1 documents
     migrate on load) and returns the ordered surface chain that reaches
-    ``detector_id``, as a dict. Raises ``ValueError`` when the ray never
-    reaches the detector (the message lists every branch's fate) or reaches it
-    along more than one chain.
+    ``detector_id``, as a dict. ``lambda_um`` traces it at that wavelength in
+    place of the source's highest-weight line. Raises ``ValueError`` when the
+    ray never reaches the detector (the message lists every branch's fate) or
+    reaches it along more than one chain.
     """
     return json.loads(
-        _native.scene3_sequence(_as_ocanvas_json(scene), source_id, detector_id, revision)
+        _native.scene3_sequence(
+            _as_ocanvas_json(scene), source_id, detector_id, revision, lambda_um
+        )
+    )
+
+
+def scene3_axial_throughput(
+    scene: Any, source_id: int, lambdas_um: list[float], revision: int = 0
+) -> list[dict]:
+    """What the axial ray of ``source_id`` brings to each detector (flux, and
+    signal with the detector's QE) and leaves in each body's bulk, at each of
+    ``lambdas_um``, for unit launch flux: one dict per wavelength,
+    ``{"lambdaUm", "detectors": [...], "bodies": [...]}``."""
+    return json.loads(
+        _native.scene3_axial_throughput(
+            _as_ocanvas_json(scene), source_id, list(lambdas_um), revision
+        )
     )
 
 

@@ -178,24 +178,57 @@ fn validate(ocanvas_json: &str) -> PyResult<u32> {
 /// the axial ray never reaches the detector (the message lists every branch's
 /// fate), or it reaches it along more than one chain (the message lists the
 /// chains).
+///
+/// `lambda_um` traces the axial ray at that wavelength in place of the
+/// source's highest-weight line.
 #[pyfunction]
-#[pyo3(signature = (ocanvas_json, source_id, detector_id, revision = 0))]
+#[pyo3(signature = (ocanvas_json, source_id, detector_id, revision = 0, lambda_um = None))]
 fn scene3_sequence(
     ocanvas_json: &str,
     source_id: u64,
     detector_id: u64,
     revision: u64,
+    lambda_um: Option<f64>,
 ) -> PyResult<String> {
     let (scene, _report) = read_document(ocanvas_json)
         .and_then(Document::into_scene3)
         .map_err(doc_err)?;
-    oc_trace::sequence3::extract_sequence3(
+    oc_trace::sequence3::extract_sequence3_at(
         &scene,
         oc_core::id::SourceId(source_id),
         oc_core::id::DetectorId(detector_id),
         revision,
+        lambda_um,
     )
     .map(|p| p.to_json())
+    .map_err(to_py_err)
+}
+
+/// What the axial ray of `source_id` brings to each detector, and leaves in
+/// each body's bulk, at each of `lambdas_um`, unit launch flux. Returns a JSON
+/// list of `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
+/// "bodies": [{"body", "absorbed"}]}`.
+///
+/// Raises `ValueError` when the document does not parse, the source is
+/// unknown, or a wavelength is not a positive number.
+#[pyfunction]
+#[pyo3(signature = (ocanvas_json, source_id, lambdas_um, revision = 0))]
+fn scene3_axial_throughput(
+    ocanvas_json: &str,
+    source_id: u64,
+    lambdas_um: Vec<f64>,
+    revision: u64,
+) -> PyResult<String> {
+    let (scene, _report) = read_document(ocanvas_json)
+        .and_then(Document::into_scene3)
+        .map_err(doc_err)?;
+    oc_trace::sequence3::axial_throughput3(
+        &scene,
+        oc_core::id::SourceId(source_id),
+        &lambdas_um,
+        revision,
+    )
+    .map(|rows| oc_trace::sequence3::throughput_json(&rows))
     .map_err(to_py_err)
 }
 
@@ -493,6 +526,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seq_to_scene3, m)?)?;
     m.add_function(wrap_pyfunction!(scene3_sequence, m)?)?;
     m.add_function(wrap_pyfunction!(scene3_sequence_for_intent, m)?)?;
+    m.add_function(wrap_pyfunction!(scene3_axial_throughput, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_rt, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_amplitudes, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_indices, m)?)?;

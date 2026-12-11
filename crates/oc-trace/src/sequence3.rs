@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use oc_core::id::{DetectorId, PathId, PathIntentId, SourceId};
+use oc_core::id::{BodyId, DetectorId, PathId, PathIntentId, SourceId};
 use oc_core::scene3::{Scene3, Source3};
 use oc_core::seq3::{
     SeqAction, SeqHit3, SeqHitKind, SeqLaunch3, SeqTerminal3, SequencePrescription3, SEQ3_FORMAT,
@@ -32,7 +32,7 @@ use oc_core::seq3::{
 };
 use oc_core::vec3::{Ray3, Vec3};
 
-use crate::result3::{ChildRole, LaunchRay3, TraceEvent3, TraceEventKind};
+use crate::result3::{ChildRole, LaunchRay3, ObjectRef3, TraceEvent3, TraceEventKind};
 use crate::tracer3::{trace3, TraceConfig3};
 
 /// Why a sequence could not be extracted. Every variant is a statement about
@@ -176,6 +176,19 @@ pub fn extract_sequence3(
     detector: DetectorId,
     revision: u64,
 ) -> Result<SequencePrescription3, SequenceError> {
+    extract_sequence3_at(scene, source, detector, revision, None)
+}
+
+/// [`extract_sequence3`] with the axial ray at `lambda_um` in place of the
+/// source's highest-weight line: the path a chosen wavelength takes, such as
+/// a dye's light where the filters pass it. `None` keeps the source's line.
+pub fn extract_sequence3_at(
+    scene: &Scene3,
+    source: SourceId,
+    detector: DetectorId,
+    revision: u64,
+    lambda_um: Option<f64>,
+) -> Result<SequencePrescription3, SequenceError> {
     let src = scene
         .sources
         .iter()
@@ -185,7 +198,10 @@ pub fn extract_sequence3(
         return Err(SequenceError::DetectorNotFound(detector));
     }
 
-    let launch = axial_launch(src)?;
+    let mut launch = axial_launch(src)?;
+    if let Some(lambda) = lambda_um {
+        launch.lambda_um = checked_wavelength(source, lambda)?;
+    }
     let cfg = extraction_config(revision);
     let result = trace3(scene, &[launch], &cfg);
     let events = &result.events;
@@ -308,6 +324,116 @@ pub fn extract_sequence3(
             detector,
             chains: survivors.iter().map(|(_, i)| chain_summary(*i)).collect(),
         }),
+    }
+}
+
+/// What the axial ray of a source does at one wavelength
+/// ([`axial_throughput3`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxialThroughput3 {
+    pub lambda_um: f64,
+    /// `(detector, incident flux, signal)` for each detector the ray reached;
+    /// the signal weights the flux by the detector's response (its QE).
+    pub detectors: Vec<(DetectorId, f64, f64)>,
+    /// `(body, absorbed flux)` for each body whose bulk absorbed some of it.
+    pub bodies: Vec<(BodyId, f64)>,
+}
+
+impl AxialThroughput3 {
+    /// `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
+    /// "bodies": [{"body", "absorbed"}]}`.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "lambdaUm": self.lambda_um,
+            "detectors": self.detectors.iter()
+                .map(|(d, flux, signal)| serde_json::json!({"detector": d.raw(), "flux": flux, "signal": signal}))
+                .collect::<Vec<_>>(),
+            "bodies": self.bodies.iter()
+                .map(|(b, absorbed)| serde_json::json!({"body": b.raw(), "absorbed": absorbed}))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// A JSON list of [`AxialThroughput3::to_value`], one for each wavelength.
+pub fn throughput_json(rows: &[AxialThroughput3]) -> String {
+    serde_json::Value::Array(rows.iter().map(AxialThroughput3::to_value).collect()).to_string()
+}
+
+/// What the axial ray of `source` does at each of `lambdas_um`: the flux it
+/// brings to each detector, with the detector's signal, and the flux each
+/// body's bulk absorbs from it. Unit launch flux, ghosts off, every split's
+/// arms followed, as the extraction traces: one ray for each wavelength, so
+/// the numbers carry no sampling noise. A probe detector counts each crossing.
+///
+/// This is the spectral budget along the light paths: what a filter set passes
+/// of a source's lines, what a dye absorbs of them, what of a dye's light
+/// reaches a camera. It is not the power of a whole beam, which
+/// [`crate::tracer3`]'s sampled trace gives.
+pub fn axial_throughput3(
+    scene: &Scene3,
+    source: SourceId,
+    lambdas_um: &[f64],
+    revision: u64,
+) -> Result<Vec<AxialThroughput3>, SequenceError> {
+    let src = scene
+        .sources
+        .iter()
+        .find(|s| s.id == source)
+        .ok_or(SequenceError::SourceNotFound(source))?;
+    let base = axial_launch(src)?;
+    let cfg = TraceConfig3 {
+        record_events: false,
+        object_ledger: true,
+        ..extraction_config(revision)
+    };
+    lambdas_um
+        .iter()
+        .map(|&lambda| {
+            let launch = LaunchRay3 {
+                lambda_um: checked_wavelength(source, lambda)?,
+                ..base
+            };
+            let result = trace3(scene, &[launch], &cfg);
+            let detectors = result
+                .detectors
+                .iter()
+                .filter(|d| d.total_incident > 0.0)
+                .map(|d| (d.detector, d.total_incident, d.total_signal))
+                .collect();
+            let mut bodies: Vec<(BodyId, f64)> = Vec::new();
+            for entry in &result.objects {
+                let ObjectRef3::Body(index, _) = entry.object else {
+                    continue;
+                };
+                let absorbed = entry.ledger.absorbed_volume;
+                if absorbed <= 0.0 {
+                    continue;
+                }
+                let id = scene.bodies[index].id();
+                match bodies.iter_mut().find(|(b, _)| *b == id) {
+                    Some((_, total)) => *total += absorbed,
+                    None => bodies.push((id, absorbed)),
+                }
+            }
+            Ok(AxialThroughput3 {
+                lambda_um: lambda,
+                detectors,
+                bodies,
+            })
+        })
+        .collect()
+}
+
+/// A wavelength the axial ray can carry: finite and positive.
+fn checked_wavelength(source: SourceId, lambda_um: f64) -> Result<f64, SequenceError> {
+    if lambda_um.is_finite() && lambda_um > 0.0 {
+        Ok(lambda_um)
+    } else {
+        Err(SequenceError::DegenerateSource {
+            source,
+            reason: format!("wavelength {lambda_um} µm is not a positive number"),
+        })
     }
 }
 
@@ -638,6 +764,85 @@ mod tests {
         assert!(close(back.n_after, 1.0));
         // OPL through the glass exceeds geometric arc.
         assert!(p.terminal.opl_mm > p.terminal.cum_arc_mm);
+    }
+
+    #[test]
+    fn throughput_splits_the_ray_by_the_surface_at_each_wavelength() {
+        use oc_core::scene3::{Interpolation, OutOfRangePolicy};
+        let mut s = Scene3::new();
+        let src = beam(&mut s, Vec3::new(-40.0, 0.0, 0.0));
+        // Reflects a quarter at every wavelength; passes 1 at 0.4 µm falling to 0 at 0.7 µm.
+        let rt = SurfaceResponse::ExplicitRt {
+            reflectance: SpectralScalar::Constant(0.25),
+            transmittance: SpectralScalar::Tabulated {
+                lambda_um: vec![0.4, 0.7],
+                values: vec![0.75, 0.0],
+                interpolation: Interpolation::Linear,
+                out_of_range: OutOfRangePolicy::Clamp,
+            },
+        };
+        s.add_planar_element(Vec3::ZERO, 12.0, 135.0, rt.clone(), rt);
+        let det_r = s.add_area_detector(Vec3::new(0.0, 60.0, 0.0), -Vec3::Y, 10.0, 10.0, [4, 4]);
+        let det_t = s.add_area_detector(Vec3::new(60.0, 0.0, 0.0), -Vec3::X, 10.0, 10.0, [4, 4]);
+
+        let rows = axial_throughput3(&s, src, &[0.4, 0.55, 0.7], 0).unwrap();
+        let flux = |row: &AxialThroughput3, d: DetectorId| {
+            row.detectors.iter().find(|(id, _, _)| *id == d).map_or(0.0, |(_, f, _)| *f)
+        };
+        assert_eq!(rows.len(), 3);
+        assert!(close(rows[1].lambda_um, 0.55));
+        for (row, t) in rows.iter().zip([0.75, 0.375, 0.0]) {
+            assert!(close(flux(row, det_r), 0.25), "{row:?}");
+            assert!(close(flux(row, det_t), t), "{row:?}");
+            // A unity-response detector reads its flux as its signal.
+            assert!(row.detectors.iter().all(|(_, f, sig)| close(*f, *sig)));
+            assert!(row.bodies.is_empty());
+        }
+        let json: serde_json::Value = serde_json::from_str(&throughput_json(&rows)).unwrap();
+        assert_eq!(json[0]["detectors"].as_array().unwrap().len(), 2);
+        assert!(close(json[2]["lambdaUm"].as_f64().unwrap(), 0.7));
+    }
+
+    #[test]
+    fn throughput_books_what_a_body_absorbs() {
+        use oc_core::scene3::AbsorptionModel;
+        let mut s = Scene3::new();
+        let body = s.add_singlet(Vec3::ZERO, SingletGeom::biconvex(), 1.5168, 64.17);
+        s.bodies.last_mut().unwrap().absorption = AbsorptionModel::Constant { alpha_per_mm: 0.1 };
+        let src = beam(&mut s, Vec3::new(-70.0, 0.0, 0.0));
+        s.add_area_detector(Vec3::new(48.0, 0.0, 0.0), -Vec3::X, 12.0, 12.0, [8, 8]);
+
+        let row = &axial_throughput3(&s, src, &[0.55], 0).unwrap()[0];
+        assert_eq!(row.bodies.len(), 1);
+        let (id, absorbed) = row.bodies[0];
+        assert_eq!(id, body);
+        // Along the axis the ray crosses the 4 mm centre: 1 − e^(−0.4) of what enters,
+        // and what enters is the launch less the front face's reflection.
+        let bulk = 1.0 - (-0.4_f64).exp();
+        assert!(absorbed > 0.9 * bulk && absorbed <= bulk + 1e-9, "absorbed {absorbed}, bulk {bulk}");
+    }
+
+    #[test]
+    fn a_path_can_be_read_at_another_wavelength() {
+        let mut s = Scene3::new();
+        let src = beam(&mut s, Vec3::new(-40.0, 0.0, 0.0));
+        s.add_planar_element(Vec3::ZERO, 12.0, 135.0, mirror(1.0), mirror(1.0));
+        let det = s.add_area_detector(Vec3::new(0.0, 60.0, 0.0), -Vec3::Y, 10.0, 10.0, [4, 4]);
+
+        let p = extract_sequence3_at(&s, src, det, 0, Some(0.65)).unwrap();
+        assert!(close(p.launch.lambda_um, 0.65));
+        assert_eq!(p.hits.len(), 1);
+        for bad in [0.0, -0.5, f64::NAN] {
+            assert!(matches!(
+                extract_sequence3_at(&s, src, det, 0, Some(bad)),
+                Err(SequenceError::DegenerateSource { .. })
+            ));
+            assert!(axial_throughput3(&s, src, &[bad], 0).is_err());
+        }
+        assert_eq!(
+            axial_throughput3(&s, SourceId(9999), &[0.5], 0).unwrap_err(),
+            SequenceError::SourceNotFound(SourceId(9999))
+        );
     }
 
     #[test]

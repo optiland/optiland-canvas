@@ -1940,6 +1940,53 @@ impl Canvas {
         .map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// [`Canvas::sequence_json`] with the axial ray at `lambda_um` in place of
+    /// the source's highest-weight line.
+    #[wasm_bindgen(js_name = sequenceAtJSON)]
+    pub fn sequence_at_json(
+        &self,
+        source_id: f64,
+        detector_id: f64,
+        lambda_um: f64,
+    ) -> Result<String, JsError> {
+        let Some(scene) = &self.scene3 else {
+            return Err(JsError::new("no 3D scene loaded"));
+        };
+        oc_trace::sequence3::extract_sequence3_at(
+            scene,
+            oc_core::id::SourceId(source_id as u64),
+            oc_core::id::DetectorId(detector_id as u64),
+            self.revision,
+            Some(lambda_um),
+        )
+        .map(|p| p.to_json())
+        .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// What the axial ray of `source_id` brings to each detector, and leaves
+    /// in each body's bulk, at each of `lambdas_um` (unit launch flux): a JSON
+    /// list of `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
+    /// "bodies": [{"body", "absorbed"}]}`. Throws when no 3D scene is loaded,
+    /// the source is unknown, or a wavelength is not positive.
+    #[wasm_bindgen(js_name = axialThroughputJSON)]
+    pub fn axial_throughput_json(
+        &self,
+        source_id: f64,
+        lambdas_um: &[f64],
+    ) -> Result<String, JsError> {
+        let Some(scene) = &self.scene3 else {
+            return Err(JsError::new("no 3D scene loaded"));
+        };
+        oc_trace::sequence3::axial_throughput3(
+            scene,
+            oc_core::id::SourceId(source_id as u64),
+            lambdas_um,
+            self.revision,
+        )
+        .map(|rows| oc_trace::sequence3::throughput_json(&rows))
+        .map_err(|e| JsError::new(&e.to_string()))
+    }
+
     /// [`Canvas::sequence_json`] for a declared
     /// [`PrimaryPathIntent`](oc_core::scene3::PrimaryPathIntent): resolves the
     /// intent's source/detector pair and stamps the intent id into the

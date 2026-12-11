@@ -17,7 +17,7 @@
 //! substrate becomes a millimetre of that material on the scene's far medium,
 //! provenance and the profile go.
 
-use crate::scene3::{Scene3, SceneError, SurfaceResponse};
+use crate::scene3::{AbsorptionModel, Scene3, SceneError, SurfaceResponse};
 use crate::thinfilm::{Coating, CoatingBacking, FilmLayer, FilmMaterial, Provenance};
 
 /// Run `f` on every coating in the scene: standalone surfaces, both sides,
@@ -211,6 +211,22 @@ fn tables_to_v2(scene: &mut Scene3, losses: &mut Vec<String>) {
     }
 }
 
+/// A body's dyes are v3: v2 gets their summed attenuation as one table
+/// ([`AbsorptionModel::summed`]), which absorbs exactly as they do, and loses
+/// which dye is which, the quantum yields and the emission spectra.
+fn dyes_to_v2(scene: &mut Scene3, losses: &mut Vec<String>) {
+    for b in &mut scene.bodies {
+        if let AbsorptionModel::Dyes { dyes, .. } = &b.absorption {
+            losses.push(format!(
+                "body {}: its {} dye(s) are written as their summed absorption table; their names, quantum yields and emission spectra are dropped",
+                b.common.id.0,
+                dyes.len()
+            ));
+            b.absorption = b.absorption.summed();
+        }
+    }
+}
+
 /// The scene as a v2 document, and what v2 could not say.
 ///
 /// Empty losses means the v2 document holds everything the scene does, which
@@ -258,6 +274,7 @@ pub fn to_v2(scene: &Scene3) -> (Scene3, Vec<String>) {
         }
     });
     tables_to_v2(&mut s, &mut losses);
+    dyes_to_v2(&mut s, &mut losses);
     if !s.film_catalog.is_empty() {
         s.film_catalog.clear();
     }

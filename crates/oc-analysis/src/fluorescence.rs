@@ -1,12 +1,20 @@
 //! `fluorescence`: light a dye absorbs and emits again, traced in two coupled
 //! stages through the real optics.
 //!
-//! **The physics.** Excitation light enters a dye body; the dye absorbs it
-//! by Beer–Lambert along the body's own absorption, `α(λ) = ln 10 · ε(λ) · c`
-//! per mm; every watt it absorbs gives `quantumYield` watts of emission, at
-//! the point of absorption, the same in every direction over 4π, unpolarized,
-//! with the dye's emission spectrum; and that light is traced on through the
-//! optics like any other.
+//! **The dyes.** A body whose absorption is `AbsorptionModel::Dyes` holds
+//! its dyes; each with a quantum yield fluoresces, and the job takes them all
+//! unless the request picks some. A request may still define a dye of its
+//! own on a body whose whole absorption is that dye (the older form).
+//!
+//! **The physics.** Excitation light enters a dye body; the body absorbs it
+//! by Beer–Lambert along its own absorption, `α(λ) = background(λ) +
+//! Σ_k ln 10 · ε_k(λ) · c_k` per mm, and of what it absorbs at `λ` dye `k`
+//! takes `α_k(λ) / α(λ)`. A dye emits `quantumYield` photons per photon it
+//! absorbs: of `P` watts absorbed at `λ_abs`, `quantumYield · P · λ_abs ·
+//! Σ_i p_i / λ_i` watts, with `p` its emission's photon spectrum normalized,
+//! at the point of absorption, the same in every direction over 4π,
+//! unpolarized, with the power spectrum `p_i / λ_i`; and that light is traced
+//! on through the optics like any other.
 //!
 //! **Two stages.** Linear fluorescence is a sum over the points of
 //! absorption: the light emitted at a point is proportional to the power
@@ -26,8 +34,8 @@
 //!    becomes a scene of its own: the scene with its sources replaced by one
 //!    point source per lit voxel, at the voxel's flux-weighted centroid,
 //!    uniform over the whole sphere (a cone of half-angle π), with the dye's
-//!    emission spectrum and a flux of the voxel's absorbed power times the
-//!    quantum yield. A point inside a body starts in that body's medium, so
+//!    emission spectrum and the power the voxel's absorption gives by the
+//!    rule above. A point inside a body starts in that body's medium, so
 //!    the dye's own absorption takes its share of the emission on the way
 //!    out: the inner-filter effect, in both stages.
 //!
@@ -54,8 +62,8 @@ use oc_core::geom3::Intersect3;
 use oc_core::id::SourceId;
 use oc_core::scene::Spectrum;
 use oc_core::scene3::{
-    AbsorptionModel, AngularDistribution3, SamplingSequence, Scene3, Source3, SourceSampling,
-    SpatialDistribution3,
+    emission_power_bands, AbsorptionModel, AngularDistribution3, SamplingSequence, Scene3, Source3,
+    SourceSampling, SpatialDistribution3,
 };
 use oc_core::vec3::{Isometry3, Vec3};
 use oc_trace::result3::spectral_bin;
@@ -65,7 +73,7 @@ use oc_trace::{
 };
 use serde_json::{json, Value};
 
-use crate::request::FluorescenceParams;
+use crate::request::{DyeSpec, FluorescenceParams};
 use crate::stats::Estimate;
 
 /// Voxels along each axis of a dye's bounding box when the request names
@@ -97,13 +105,22 @@ pub(crate) fn emission_share(p: &FluorescenceParams) -> Result<f64, String> {
 /// A dye, checked against the scene, and the grid its absorption is binned on.
 #[derive(Debug, Clone)]
 struct Dye {
+    /// Its name in the result, unique in the job.
     name: String,
     /// The body's index in the scene, and its id.
     body: usize,
     id: u64,
+    /// For a dye the scene holds: its index among the body's dyes, and its
+    /// name there. It takes its share `α_k / α` of what the body absorbs. A
+    /// dye the request defines has none: the body's whole absorption is its.
+    slot: Option<(usize, String)>,
+    /// Photons emitted per photon absorbed.
     qy: f64,
-    /// `(λ µm, relative power)`.
+    /// The emission as power bands, `(λ µm, share of the power)`.
     spectrum: Vec<(f64, f64)>,
+    /// `Σ p_i / λ_i` of the emission's photon spectrum `p` (normalized),
+    /// µm⁻¹: a voxel that absorbed `Σ P · λ` emits `qy · Σ P · λ · per_um`.
+    per_um: f64,
     /// The grid: its low corner, a voxel's size, and the counts.
     lo: Vec3,
     size: Vec3,
@@ -141,8 +158,9 @@ struct Absorbed {
     lines: BTreeMap<u64, (f64, f64, Vec<f64>)>,
 }
 
-/// One voxel's sums in one pass: flux, and flux × x, y, z.
-type Cell = [f64; 4];
+/// One voxel's sums in one pass: flux, flux × x, y, z, and flux × λ (the
+/// photons it absorbed, times `hc`).
+type Cell = [f64; 5];
 
 /// One pass's sums on one detector, from one trace.
 #[derive(Debug, Clone, Default)]
@@ -176,6 +194,9 @@ impl Reading {
 #[derive(Debug, Clone)]
 pub(crate) struct Fluorescence {
     dyes: Vec<Dye>,
+    /// The absorption of each body whose dyes are in `dyes` by slot, by the
+    /// body's index: what shares a deposit out.
+    shares: BTreeMap<usize, AbsorptionModel>,
     passes: usize,
     /// The emission rays each pass of each dye aims at.
     emission_rays: u64,
@@ -232,7 +253,48 @@ fn allocate(cells: &BTreeMap<u32, Cell>, n: u64) -> Vec<(u32, Cell, u32)> {
         .collect()
 }
 
+/// Which dye a job traces: one the scene holds (a body's index, and the
+/// dye's index among its dyes), or one the request defines (its entry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pick {
+    Scene(usize, usize),
+    Request(usize),
+}
+
+/// Why a pick of the scene's dyes matched none.
+fn no_match(scene: &Scene3, spec: &DyeSpec, body: Option<usize>) -> String {
+    if let (Some(i), Some(id)) = (body, spec.body) {
+        if scene.bodies[i].absorption.dyes().is_empty() {
+            return bad(format!(
+                "body {id} holds no dyes; to make its absorption a dye, give the entry quantumYield and emission"
+            ));
+        }
+    }
+    let at = spec
+        .body
+        .map_or(String::new(), |id| format!(" in body {id}"));
+    let absorbs_only = scene.bodies.iter().enumerate().any(|(i, b)| {
+        body.map_or(true, |j| j == i)
+            && b.absorption
+                .dyes()
+                .iter()
+                .any(|d| spec.name.as_ref().map_or(true, |n| d.name == *n) && !d.is_fluorescent())
+    });
+    match (&spec.name, absorbs_only) {
+        (Some(n), true) => bad(format!(
+            "dye {n:?}{at} has no quantum yield: it absorbs only and emits nothing"
+        )),
+        (None, true) => bad(format!(
+            "no dye{at} has a quantum yield: they absorb only and emit nothing"
+        )),
+        (Some(n), false) => bad(format!("the scene holds no dye {n:?}{at}")),
+        (None, false) => bad(format!("the scene holds no dye{at}")),
+    }
+}
+
 impl Fluorescence {
+    /// The job's dyes, checked against `scene`; `emission_rays` is a pass's
+    /// emission rays, split evenly across the dyes.
     pub(crate) fn new(
         scene: &Scene3,
         p: &FluorescenceParams,
@@ -243,9 +305,6 @@ impl Fluorescence {
         if scene.detectors.is_empty() {
             return Err(bad("the scene has no detector to read".into()));
         }
-        if p.dyes.is_empty() {
-            return Err(bad("name at least one dye".into()));
-        }
         let counts = p.voxels.map_or([DEFAULT_VOXELS; 3], |v| v.counts());
         if counts.iter().any(|&n| n == 0 || n > MAX_AXIS)
             || counts.iter().map(|&n| n as u64).product::<u64>() > MAX_VOXELS
@@ -254,7 +313,84 @@ impl Fluorescence {
                 "voxels must be 1 to {MAX_AXIS} along each axis and at most {MAX_VOXELS} in all, not {counts:?}"
             )));
         }
-        let given: Vec<String> = p.dyes.iter().filter_map(|d| d.name.clone()).collect();
+        let body_of = |id: u64| {
+            scene
+                .bodies
+                .iter()
+                .position(|b| b.common.id.0 == id)
+                .ok_or_else(|| bad(format!("no body has id {id}")))
+        };
+        // Every dye the scene holds that fluoresces, in the scene's order.
+        let fluorescent: Vec<(usize, usize)> = scene
+            .bodies
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| {
+                b.absorption
+                    .dyes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.is_fluorescent())
+                    .map(move |(k, _)| (i, k))
+            })
+            .collect();
+        let specs: &[DyeSpec] = p.dyes.as_deref().unwrap_or(&[]);
+        let mut picks: Vec<Pick> = Vec::new();
+        match &p.dyes {
+            None => {
+                if fluorescent.is_empty() {
+                    return Err(bad(
+                        "the scene holds no dye that fluoresces (a dye with a quantum yield in a body's Dyes absorption), and the request names none"
+                            .into(),
+                    ));
+                }
+                picks.extend(fluorescent.iter().map(|&(i, k)| Pick::Scene(i, k)));
+            }
+            Some(list) if list.is_empty() => {
+                return Err(bad(
+                    "name at least one dye, or leave dyes out to take every dye in the scene that fluoresces"
+                        .into(),
+                ));
+            }
+            Some(list) => {
+                for (n, spec) in list.iter().enumerate() {
+                    if spec.quantum_yield.is_some() || spec.emission.is_some() {
+                        picks.push(Pick::Request(n));
+                        continue;
+                    }
+                    if spec.body.is_none() && spec.name.is_none() {
+                        return Err(bad(
+                            "an entry of dyes picks the scene's dyes by body, name or both, or defines a dye with body, quantumYield and emission"
+                                .into(),
+                        ));
+                    }
+                    let body = spec.body.map(body_of).transpose()?;
+                    let mut any = false;
+                    for &(i, k) in &fluorescent {
+                        let d = &scene.bodies[i].absorption.dyes()[k];
+                        if body.map_or(true, |b| b == i)
+                            && spec.name.as_ref().map_or(true, |nm| d.name == *nm)
+                        {
+                            any = true;
+                            if !picks.contains(&Pick::Scene(i, k)) {
+                                picks.push(Pick::Scene(i, k));
+                            }
+                        }
+                    }
+                    if !any {
+                        return Err(no_match(scene, spec, body));
+                    }
+                }
+            }
+        }
+        // The names a request gives its own dyes: none empty, none twice.
+        let given: Vec<String> = picks
+            .iter()
+            .filter_map(|pk| match pk {
+                Pick::Request(n) => specs[*n].name.clone(),
+                Pick::Scene(..) => None,
+            })
+            .collect();
         for (k, n) in given.iter().enumerate() {
             if n.trim().is_empty() {
                 return Err(bad("a dye's name is empty".into()));
@@ -264,39 +400,66 @@ impl Fluorescence {
             }
         }
         let mut dyes: Vec<Dye> = Vec::new();
-        for spec in &p.dyes {
-            let id = spec.body;
-            let body = scene
-                .bodies
-                .iter()
-                .position(|b| b.common.id.0 == id)
-                .ok_or_else(|| bad(format!("no body has id {id}")))?;
-            if dyes.iter().any(|d| d.body == body) {
-                return Err(bad(format!("body {id} is named as two dyes")));
-            }
+        let mut shares = BTreeMap::new();
+        for pick in picks {
+            let (body, slot, qy, emission, wanted) = match pick {
+                Pick::Scene(i, k) => {
+                    let model = &scene.bodies[i].absorption;
+                    let d = &model.dyes()[k];
+                    shares.entry(i).or_insert_with(|| model.clone());
+                    let (Some(qy), Some(power)) = (d.quantum_yield, d.emission_power()) else {
+                        unreachable!("a dye that fluoresces has a quantum yield and an emission")
+                    };
+                    (
+                        i,
+                        Some((k, d.name.clone())),
+                        qy,
+                        power,
+                        Some(d.name.clone()),
+                    )
+                }
+                Pick::Request(n) => {
+                    let spec = &specs[n];
+                    let Some(id) = spec.body else {
+                        return Err(bad(
+                            "a dye the request defines names its body, by object id".into(),
+                        ));
+                    };
+                    let body = body_of(id)?;
+                    if dyes.iter().any(|d| d.body == body) {
+                        return Err(bad(format!("body {id} is named as two dyes")));
+                    }
+                    let b = &scene.bodies[body];
+                    if matches!(b.absorption, AbsorptionModel::Dyes { .. }) {
+                        return Err(bad(format!(
+                            "body {id} holds its dyes in the scene: pick them by body or name, without quantumYield and emission"
+                        )));
+                    }
+                    if matches!(b.absorption, AbsorptionModel::None) {
+                        return Err(bad(format!(
+                            "body {id} absorbs nothing: give it the dye's absorption, ln 10 · ε(λ) · c per mm"
+                        )));
+                    }
+                    let qy = spec.quantum_yield.unwrap_or(f64::NAN);
+                    if !(qy.is_finite() && qy > 0.0 && qy <= 1.0) {
+                        return Err(bad(format!(
+                            "the quantum yield of the dye in body {id} must be given, in (0, 1] photons per photon, not {qy}"
+                        )));
+                    }
+                    let power = spec
+                        .emission
+                        .as_ref()
+                        .and_then(|e| emission_power_bands(&e.lambda_um, &e.weight))
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "the emission of the dye in body {id} must be given: as many weights as wavelengths, at least one, wavelengths above 0 µm and increasing, every weight at or above 0, not all 0"
+                            ))
+                        })?;
+                    (body, None, qy, power, spec.name.clone())
+                }
+            };
             let b = &scene.bodies[body];
-            if matches!(b.absorption, AbsorptionModel::None) {
-                return Err(bad(format!(
-                    "body {id} absorbs nothing: give it the dye's absorption, ln 10 · ε(λ) · c per mm"
-                )));
-            }
-            let qy = spec.quantum_yield;
-            if !(qy.is_finite() && qy > 0.0 && qy <= 1.0) {
-                return Err(bad(format!(
-                    "the quantum yield of the dye in body {id} must be in (0, 1], not {qy}"
-                )));
-            }
-            let e = &spec.emission;
-            let spectrum_bad = e.lambda_um.is_empty()
-                || e.lambda_um.len() != e.weight.len()
-                || e.lambda_um.iter().any(|l| !(l.is_finite() && *l > 0.0))
-                || e.weight.iter().any(|w| !(w.is_finite() && *w >= 0.0))
-                || e.weight.iter().sum::<f64>() <= 0.0;
-            if spectrum_bad {
-                return Err(bad(format!(
-                    "the emission of the dye in body {id} must give as many weights as wavelengths, at least one, every wavelength above 0 µm and every weight at or above 0, not all 0"
-                )));
-            }
+            let id = b.common.id.0;
             let bb = b.geometry.aabb_world(&b.common.transform);
             let extent = bb.max - bb.min;
             if !(bb.min.is_finite() && bb.max.is_finite())
@@ -311,14 +474,18 @@ impl Fluorescence {
                 extent.y / counts[1] as f64,
                 extent.z / counts[2] as f64,
             );
-            let name = match &spec.name {
-                Some(n) => n.clone(),
-                None => {
-                    let base = if b.common.label.trim().is_empty() {
-                        format!("body {id}")
-                    } else {
-                        b.common.label.clone()
-                    };
+            let name = match (&slot, wanted) {
+                // A request's own name stands as given.
+                (None, Some(n)) => n,
+                // A scene dye's name, or the body's: made unique with the id.
+                (_, base) => {
+                    let base = base.unwrap_or_else(|| {
+                        if b.common.label.trim().is_empty() {
+                            format!("body {id}")
+                        } else {
+                            b.common.label.clone()
+                        }
+                    });
                     let taken =
                         |n: &str| given.iter().any(|g| g == n) || dyes.iter().any(|d| d.name == n);
                     if taken(&base) {
@@ -332,13 +499,10 @@ impl Fluorescence {
                 name,
                 body,
                 id,
+                slot,
                 qy,
-                spectrum: e
-                    .lambda_um
-                    .iter()
-                    .copied()
-                    .zip(e.weight.iter().copied())
-                    .collect(),
+                spectrum: emission.bands,
+                per_um: emission.per_um,
                 lo: bb.min,
                 size,
                 counts,
@@ -357,8 +521,9 @@ impl Fluorescence {
             .fold(0x005E_EDF1_u64, |a, s| mix(a, s.id.0, s.samples.seed));
         Ok(Self {
             dyes,
+            shares,
             passes: m,
-            emission_rays: emission_rays.max(1),
+            emission_rays: (emission_rays / n_dyes.max(1) as u64).max(1),
             seed,
             absorbed: vec![vec![absorbed; n_src]; n_dyes],
             cells: vec![vec![BTreeMap::new(); m]; n_dyes],
@@ -388,6 +553,10 @@ impl Fluorescence {
         pass: usize,
         part: &mut TracePart3,
     ) {
+        let m = self.passes;
+        // The shares of the body and wavelength last seen: a block's deposits
+        // come in runs of one ray, so of one wavelength.
+        let mut last: Option<(usize, u64, Vec<f64>)> = None;
         for d in part.take_deposits() {
             if d.layer != DepositLayer::Bulk {
                 continue;
@@ -395,26 +564,50 @@ impl Fluorescence {
             let ObjectRef3::Body(i, _) = d.object else {
                 continue;
             };
-            let Some(k) = self.dyes.iter().position(|y| y.body == i) else {
-                continue;
-            };
-            let a = &mut self.absorbed[k][source];
-            a.pooled += d.flux;
-            a.passes[pass] += d.flux;
-            let m = self.passes;
-            let line = a
-                .lines
-                .entry(spectral_bin(d.lambda_um).to_bits())
-                .or_insert_with(|| (0.0, 0.0, vec![0.0; m]));
-            line.0 += d.flux;
-            line.1 += d.flux * d.lambda_um;
-            line.2[pass] += d.flux;
-            let v = self.dyes[k].voxel(d.point);
-            let c = self.cells[k][pass].entry(v).or_insert([0.0; 4]);
-            c[0] += d.flux;
-            c[1] += d.flux * d.point.x;
-            c[2] += d.flux * d.point.y;
-            c[3] += d.flux * d.point.z;
+            for k in 0..self.dyes.len() {
+                if self.dyes[k].body != i {
+                    continue;
+                }
+                // A dye the request defines takes the whole deposit; a dye
+                // the scene holds, its share α_k / α at the deposit's
+                // wavelength.
+                let flux = match &self.dyes[k].slot {
+                    None => d.flux,
+                    Some((slot, _)) => {
+                        let key = d.lambda_um.to_bits();
+                        if !matches!(&last, Some((b, l, _)) if *b == i && *l == key) {
+                            let shares =
+                                self.shares.get(&i).and_then(|a| a.dye_shares(d.lambda_um));
+                            last = Some((i, key, shares.unwrap_or_default()));
+                        }
+                        let share = last
+                            .as_ref()
+                            .and_then(|x| x.2.get(*slot).copied())
+                            .unwrap_or(0.0);
+                        if share <= 0.0 {
+                            continue;
+                        }
+                        d.flux * share
+                    }
+                };
+                let a = &mut self.absorbed[k][source];
+                a.pooled += flux;
+                a.passes[pass] += flux;
+                let line = a
+                    .lines
+                    .entry(spectral_bin(d.lambda_um).to_bits())
+                    .or_insert_with(|| (0.0, 0.0, vec![0.0; m]));
+                line.0 += flux;
+                line.1 += flux * d.lambda_um;
+                line.2[pass] += flux;
+                let v = self.dyes[k].voxel(d.point);
+                let c = self.cells[k][pass].entry(v).or_insert([0.0; 5]);
+                c[0] += flux;
+                c[1] += flux * d.point.x;
+                c[2] += flux * d.point.y;
+                c[3] += flux * d.point.z;
+                c[4] += flux * d.lambda_um;
+            }
         }
         for (r, d) in self.excitation[source][pass]
             .iter_mut()
@@ -492,7 +685,8 @@ impl Fluorescence {
                         half_angle_rad: std::f64::consts::PI,
                     },
                     spectrum: spectrum.clone(),
-                    flux: d.qy * c[0],
+                    // QY photons per photon absorbed, each of energy hc/λ.
+                    flux: d.qy * c[4] * d.per_um,
                     samples: SourceSampling {
                         spatial_samples: 1,
                         angular_samples: rays,
@@ -613,6 +807,7 @@ impl Fluorescence {
                     "name": d.name,
                     "body": d.id,
                     "label": scene.bodies[d.body].common.label,
+                    "dye": d.slot.as_ref().map(|(_, n)| n),
                     "quantumYield": d.qy,
                     "absorbed": Estimate::new(absorbed, &scale(&absorbed_pp)),
                     "emitted": Estimate::new(emitted, &scale(&self.launched[i])),
@@ -760,10 +955,10 @@ mod tests {
     #[test]
     fn rays_go_to_voxels_by_power_and_every_lit_one_gets_one() {
         let mut cells = BTreeMap::new();
-        cells.insert(3, [3.0, 0.0, 0.0, 0.0]);
-        cells.insert(5, [1.0, 0.0, 0.0, 0.0]);
-        cells.insert(9, [1e-9, 0.0, 0.0, 0.0]);
-        cells.insert(11, [0.0, 0.0, 0.0, 0.0]);
+        cells.insert(3, [3.0, 0.0, 0.0, 0.0, 0.0]);
+        cells.insert(5, [1.0, 0.0, 0.0, 0.0, 0.0]);
+        cells.insert(9, [1e-9, 0.0, 0.0, 0.0, 0.0]);
+        cells.insert(11, [0.0, 0.0, 0.0, 0.0, 0.0]);
         let a = allocate(&cells, 400);
         let rays: Vec<(u32, u32)> = a.iter().map(|x| (x.0, x.2)).collect();
         // 300 and 100 rays' worth: 17² and 10².

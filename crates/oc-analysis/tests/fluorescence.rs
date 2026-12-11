@@ -4,7 +4,15 @@
 //!
 //! - a job gives the same result to the bit however it is stepped;
 //! - what a dye absorbs is the kernel's own deposit total, to the bit, and
-//!   what it emits is the quantum yield times that, pass by pass;
+//!   what it emits is the quantum yield in photons per photon: of `P` watts
+//!   absorbed at `λx`, `QY · P · λx · Σ p_i / λ_i`, pass by pass (one
+//!   emission line `λm`: `QY · P · λx / λm`);
+//! - the job finds the dyes a body holds in the scene with no list in the
+//!   request, each takes its share `α_k / α` of what the body absorbs, a dye
+//!   without a quantum yield absorbs its share and emits nothing, and a
+//!   request picks dyes by body or name;
+//! - the older request form, a dye the request defines on a body whose whole
+//!   absorption is the dye, still runs, under the same energy rule;
 //! - a thin slab in a collimated beam absorbs `1 − exp(−αd)`;
 //! - a point-like dye emits the same into every direction: detectors around
 //!   it each catch the solid-angle share of the emission;
@@ -22,17 +30,25 @@ use oc_core::id::LayerId;
 use oc_core::material::Material;
 use oc_core::scene::Spectrum;
 use oc_core::scene3::{
-    AbsorptionModel, Body3, Interpolation, ObjectCommon, OutOfRangePolicy, SamplingSequence,
-    Scene3, SolidGeometry3, SurfaceProps3,
+    AbsorptionModel, Body3, Dye, DyeCurve, Interpolation, ObjectCommon, OutOfRangePolicy,
+    SamplingSequence, Scene3, SolidGeometry3, SurfaceProps3,
 };
 use oc_core::vec3::{Isometry3, Vec3};
 use oc_trace::{DepositLayer, ObjectRef3, TraceConfig3, TraceJob3};
 use serde_json::Value;
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 /// The excitation line the dyes absorb, and the emission they give.
 const EXCITE: f64 = 0.488;
 const EMISSION: &str = r#"{"lambdaUm":[0.54,0.55,0.56],"weight":[1,2,1]}"#;
+
+/// Emitted watts per absorbed watt per unit quantum yield, for [`EMISSION`]
+/// excited at [`EXCITE`]: `λx · Σ p_i / λ_i`, with `p` = 1/4, 1/2, 1/4
+/// photons at 0.54, 0.55 and 0.56 µm. Each emitted photon carries `λx / λ`
+/// of the energy of the photon absorbed: 0.8874.
+fn energy() -> f64 {
+    EXCITE * (0.25 / 0.54 + 0.5 / 0.55 + 0.25 / 0.56)
+}
 
 fn cfg(revision: u64) -> TraceConfig3 {
     TraceConfig3 {
@@ -187,7 +203,8 @@ fn stepped_in_any_batches_it_gives_the_same_json() {
 
 /// What the dye absorbed is what the kernel deposits in it, tracing the
 /// source alone at the same rays, to the bit; and what it emits is the
-/// quantum yield times that, the pooled value and every pass.
+/// quantum yield times that times the photon energy factor, the pooled value
+/// and every pass.
 #[test]
 fn absorbed_is_the_kernels_deposit_and_emitted_is_the_yield_of_it() {
     let mut s = Scene3::new();
@@ -230,9 +247,10 @@ fn absorbed_is_the_kernels_deposit_and_emitted_is_the_yield_of_it() {
     let (e, e_se) = val(&d["emitted"]);
     assert!(a_se > 0.0, "the sphere's absorption is noisy");
     // The per-pass values are proportional, so their spread is too.
-    assert!((e - 0.8 * a).abs() < 1e-12 * a, "emitted {e}, absorbed {a}");
+    let k = 0.8 * energy();
+    assert!((e - k * a).abs() < 1e-12 * a, "emitted {e}, absorbed {a}");
     assert!(
-        (e_se - 0.8 * a_se).abs() < 1e-9 * a_se,
+        (e_se - k * a_se).abs() < 1e-9 * a_se,
         "stderr {e_se} vs {a_se}"
     );
     // One line, at the source's own wavelength.
@@ -292,7 +310,7 @@ fn a_point_like_dye_emits_the_same_into_every_direction() {
         u64::MAX,
     );
     let emitted = num(&r["result"]["dyes"][0]["emitted"]["value"]);
-    assert!((emitted - 0.8 * (1.0 - (-0.4f64).exp())).abs() < 1e-9);
+    assert!((emitted - 0.8 * energy() * (1.0 - (-0.4f64).exp())).abs() < 1e-9);
     let share = square_solid_angle(half, dist) / (4.0 * PI);
     for id in ids {
         let d = detector_of(&r, id);
@@ -444,14 +462,14 @@ fn the_emission_converges_as_the_voxels_are_refined() {
     );
     let det = detector(&mut s, Vec3::new(0.0, a, h), -Vec3::Z, a);
     let absorbed = 1.0 - (-alpha * 0.2f64).exp();
-    let want = qy * absorbed * line_share(l, a, h, |_| 1.0 / l);
+    let want = qy * energy() * absorbed * line_share(l, a, h, |_| 1.0 / l);
     let mut bias = Vec::new();
     for n in [1, 2, 4, 8, 16, 32, 64] {
         let extra = format!(r#","voxels":[1,{n},1],"emissionShare":0.9"#);
         let r = run(&s, &req(dye, 160_000, 8, &extra), u64::MAX);
         let (e, _) = val(&r["result"]["dyes"][0]["emitted"]);
         assert!(
-            (e - qy * absorbed).abs() < 1e-9,
+            (e - qy * energy() * absorbed).abs() < 1e-9,
             "every voxel emits its own: {e}"
         );
         let (f, se) = val(&detector_of(&r, det)["emission"]["flux"]);
@@ -508,8 +526,9 @@ fn along_a_long_path_the_emission_starts_where_the_kernel_deposits() {
             p * rectangle_solid_angle(-x, 2.0 * a - x, -a, a, h) / (4.0 * PI)
         })
         .sum::<f64>()
-        * qy;
-    let line = qy * line_share(l, a, h, |x| alpha * (-alpha * x).exp());
+        * qy
+        * energy();
+    let line = qy * energy() * line_share(l, a, h, |x| alpha * (-alpha * x).exp());
     let r = run(
         &s,
         &req(dye, 160_000, 8, r#","voxels":[32,1,1],"emissionShare":0.9"#),
@@ -591,4 +610,270 @@ fn a_request_the_scene_cannot_answer_is_refused() {
     let mut blind = s.clone();
     blind.detectors.clear();
     assert!(err(with(""), &blind).contains("no detector"));
+}
+
+// ---------------------------------------------------------------------------
+// Dyes the scene holds (`AbsorptionModel::Dyes`)
+// ---------------------------------------------------------------------------
+
+/// A dye of the scene that attenuates `alpha` per mm across 480 to 500 nm
+/// and nothing outside 470 to 510 nm, as [`absorbs`] does: 10 µM, with the
+/// ε that gives `alpha`. Its emission, if any, is `(λ µm, photons)`.
+fn scene_dye(name: &str, alpha: f64, qy: Option<f64>, emission: &[(f64, f64)]) -> Dye {
+    let conc_um = 10.0;
+    Dye {
+        name: name.into(),
+        source: Some(format!("test:{name}")),
+        concentration_um: conc_um,
+        epsilon_per_m_cm: alpha * 10.0 / (LN_10 * conc_um * 1e-6),
+        absorption: DyeCurve {
+            lambda_um: vec![0.47, 0.48, 0.50, 0.51],
+            value: vec![0.0, 1.0, 1.0, 0.0],
+        },
+        quantum_yield: qy,
+        emission: qy.map(|_| DyeCurve {
+            lambda_um: emission.iter().map(|e| e.0).collect(),
+            value: emission.iter().map(|e| e.1).collect(),
+        }),
+    }
+}
+
+/// The emission of [`EMISSION`], as a scene dye's photon spectrum.
+const SCENE_EMISSION: [(f64, f64); 3] = [(0.54, 1.0), (0.55, 2.0), (0.56, 1.0)];
+
+fn with_dyes(background: f64, dyes: Vec<Dye>) -> AbsorptionModel {
+    AbsorptionModel::Dyes {
+        background: Some(Box::new(AbsorptionModel::Constant {
+            alpha_per_mm: background,
+        })),
+        dyes,
+    }
+}
+
+/// A slab with two dyes that fluoresce and a stain, in a background, as in
+/// [`slab_scene`]: 0.3, 0.1 and 0.2 per mm and 0.05 per mm at 488 nm.
+fn three_dye_slab(seed: u64) -> (Scene3, u64, u64, u64) {
+    let (mut s, dye, camera, side) = slab_scene(0.4, seed);
+    s.bodies[0].absorption = with_dyes(
+        0.05,
+        vec![
+            scene_dye("A", 0.3, Some(0.6), &SCENE_EMISSION),
+            scene_dye("B", 0.1, Some(0.9), &[(0.60, 1.0)]),
+            scene_dye("stain", 0.2, None, &[]),
+        ],
+    );
+    (s, dye, camera, side)
+}
+
+/// No list in the request: the job takes every dye of the scene that
+/// fluoresces, and each takes its share `α_k / α` of what the body absorbs.
+/// The stain takes its share too and emits nothing.
+#[test]
+fn the_job_finds_the_scenes_dyes_with_no_list_and_shares_the_absorption() {
+    let (s, dye, camera, side) = three_dye_slab(1);
+    let req = r#"{"kind":"fluorescence","rays":16000,"passes":4}"#;
+    let r = run(&s, req, u64::MAX);
+    let dyes = r["result"]["dyes"].as_array().unwrap();
+    let names: Vec<&str> = dyes.iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["A", "B"], "the stain does not fluoresce");
+    assert_eq!(
+        r["result"]["emission"]["dyes"],
+        serde_json::json!(["A", "B"])
+    );
+    let total = 1.0 - (-0.65f64).exp();
+    for (d, (alpha, qy, per_um)) in dyes.iter().zip([
+        (0.3, 0.6, 0.25 / 0.54 + 0.5 / 0.55 + 0.25 / 0.56),
+        (0.1, 0.9, 1.0 / 0.60),
+    ]) {
+        assert_eq!(d["body"], dye);
+        assert_eq!(d["dye"], d["name"]);
+        assert_eq!(d["quantumYield"], qy);
+        let (a, se) = val(&d["absorbed"]);
+        // The beam is even and the slab flat: no noise.
+        let want = total * alpha / 0.65;
+        assert!(
+            (a - want).abs() < 1e-9 && se < 1e-12,
+            "{}: {a} ± {se}, want {want}",
+            d["name"]
+        );
+        let (e, _) = val(&d["emitted"]);
+        assert!(
+            (e - qy * a * EXCITE * per_um).abs() < 1e-12 * e,
+            "{}: emitted {e}",
+            d["name"]
+        );
+        let lines = d["bySource"][0]["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!((num(&lines[0]["absorbed"]["value"]) - a).abs() < 1e-15);
+    }
+    // What the body passes is what all four absorbers leave.
+    let (leak, _) = val(&detector_of(&r, camera)["excitation"]["flux"]);
+    assert!((leak - (-0.65f64).exp()).abs() < 1e-9, "leak {leak}");
+    // Both dyes' light reaches the side detector, each at its own band.
+    for j in 0..2 {
+        let (f, se) = val(&r["result"]["emission"]["flux"][j][1]);
+        assert!(f > 5.0 * se && f > 0.0, "dye {j} at the side: {f} ± {se}");
+    }
+    let side_lines = detector_of(&r, side)["emission"]["lines"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(side_lines
+        .iter()
+        .any(|l| (num(&l["meanLambdaUm"]) - 0.60).abs() < 1e-9));
+    // However it is stepped, the same JSON.
+    let whole = serde_json::to_string(&r).unwrap();
+    assert_eq!(serde_json::to_string(&run(&s, req, 37)).unwrap(), whole);
+}
+
+/// One emission line: a dye absorbing `P` at `λx` with quantum yield `QY`
+/// emits `QY · P · λx / λm`, both for a dye the scene holds and for one the
+/// request defines in the older form.
+#[test]
+fn one_emission_line_emits_qy_times_absorbed_times_lx_over_lm() {
+    let (qy, lm) = (0.6, 0.52);
+    let (mut s, dye, _, _) = slab_scene(0.4, 1);
+    s.bodies[0].absorption = with_dyes(0.0, vec![scene_dye("EGFP", 0.4, Some(qy), &[(lm, 1.0)])]);
+    let scene_form = run(
+        &s,
+        r#"{"kind":"fluorescence","rays":8000,"passes":4}"#,
+        u64::MAX,
+    );
+    let (old, _, _, _) = slab_scene(0.4, 1);
+    let old_form = run(
+        &old,
+        &format!(
+            r#"{{"kind":"fluorescence","rays":8000,"passes":4,"params":{{"dyes":[{{"body":{dye},"quantumYield":{qy},"emission":{{"lambdaUm":[{lm}],"weight":[1]}}}}]}}}}"#
+        ),
+        u64::MAX,
+    );
+    for (form, r) in [("scene", &scene_form), ("request", &old_form)] {
+        let d = &r["result"]["dyes"][0];
+        let (a, _) = val(&d["absorbed"]);
+        let (e, _) = val(&d["emitted"]);
+        let want = qy * a * EXCITE / lm;
+        eprintln!(
+            "{form}: absorbed {a:.9}, emitted {e:.9}, QY · absorbed · λx/λm = {qy} · {a:.9} · {EXCITE}/{lm} = {want:.9} ({:.6} of QY · absorbed)",
+            e / (qy * a)
+        );
+        assert!(
+            (a - (1.0 - (-0.4f64).exp())).abs() < 1e-9,
+            "{form}: absorbed {a}"
+        );
+        assert!(
+            (e - want).abs() < 1e-12 * want,
+            "{form}: emitted {e}, want {want}"
+        );
+    }
+    // The two forms absorb and emit the same.
+    let pick = |r: &Value, k: &str| num(&r["result"]["dyes"][0][k]["value"]);
+    assert!((pick(&scene_form, "emitted") - pick(&old_form, "emitted")).abs() < 1e-12);
+    assert_eq!(scene_form["result"]["dyes"][0]["dye"], "EGFP");
+    assert!(old_form["result"]["dyes"][0]["dye"].is_null());
+}
+
+/// A request picks the scene's dyes by body, by name, or both; two dyes of
+/// one name in two bodies stay apart in the result.
+#[test]
+fn a_request_picks_the_scenes_dyes_by_body_or_name() {
+    let (mut s, first, _, _) = three_dye_slab(1);
+    let second = cuboid(
+        &mut s,
+        Vec3::new(20.0, 0.0, 0.0),
+        Vec3::new(0.5, 3.0, 3.0),
+        with_dyes(0.0, vec![scene_dye("A", 0.2, Some(0.5), &SCENE_EMISSION)]),
+    );
+    let names = |picks: &str| -> Vec<(String, u64)> {
+        let req = format!(
+            r#"{{"kind":"fluorescence","rays":4000,"passes":2,"params":{{"dyes":{picks}}}}}"#
+        );
+        let r = run(&s, &req, u64::MAX);
+        r["result"]["dyes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["name"].as_str().unwrap().to_string(),
+                    d["body"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let all = names("null");
+    assert_eq!(
+        all,
+        [
+            ("A".to_string(), first),
+            ("B".to_string(), first),
+            (format!("A ({second})"), second)
+        ]
+    );
+    assert_eq!(
+        names(r#"[{"name":"A"}]"#),
+        [("A".to_string(), first), (format!("A ({second})"), second)]
+    );
+    assert_eq!(
+        names(&format!(r#"[{{"body":{second}}}]"#)),
+        [("A".to_string(), second)]
+    );
+    assert_eq!(
+        names(&format!(
+            r#"[{{"body":{first},"name":"B"}},{{"name":"B"}}]"#
+        )),
+        [("B".to_string(), first)]
+    );
+}
+
+#[test]
+fn a_request_for_dyes_the_scene_cannot_give_is_refused() {
+    let (mut s, first, _, _) = three_dye_slab(1);
+    let clear = cuboid(
+        &mut s,
+        Vec3::new(50.0, 0.0, 0.0),
+        Vec3::splat(1.0),
+        absorbs(0.1),
+    );
+    let err = |dyes: &str| {
+        let req = format!(r#"{{"kind":"fluorescence","params":{{"dyes":{dyes}}}}}"#);
+        AnalysisJob::new(&s, cfg(0), request(&req)).err().unwrap()
+    };
+    assert!(
+        err(r#"[{"name":"stain"}]"#).contains("no quantum yield"),
+        "{}",
+        err(r#"[{"name":"stain"}]"#)
+    );
+    assert!(err(r#"[{"name":"C"}]"#).contains("holds no"));
+    assert!(err(r#"[{"body":999}]"#).contains("no body has id 999"));
+    assert!(err(&format!(r#"[{{"body":{clear}}}]"#)).contains("holds no dyes"));
+    assert!(err(r#"[{}]"#).contains("by body, name or both"));
+    // The older form cannot define a dye on a body that holds its own.
+    let own = format!(r#"[{{"body":{first},"quantumYield":0.5,"emission":{EMISSION}}}]"#);
+    assert!(
+        err(&own).contains("holds its dyes in the scene"),
+        "{}",
+        err(&own)
+    );
+    // Half of the older form.
+    assert!(err(&format!(r#"[{{"body":{clear},"quantumYield":0.5}}]"#)).contains("emission"));
+    assert!(
+        err(&format!(r#"[{{"body":{clear},"emission":{EMISSION}}}]"#)).contains("quantum yield")
+    );
+    // No list, and no dye that fluoresces.
+    let mut stained = s.clone();
+    stained.bodies[0].absorption = with_dyes(0.0, vec![scene_dye("stain", 0.2, None, &[])]);
+    let e = AnalysisJob::new(&stained, cfg(0), request(r#"{"kind":"fluorescence"}"#))
+        .err()
+        .unwrap();
+    assert!(e.contains("no dye that fluoresces"), "{e}");
+    // The older form on a plain absorbing body still runs beside the
+    // scene's dyes.
+    let both = format!(
+        r#"{{"kind":"fluorescence","rays":4000,"passes":2,"params":{{"dyes":[{{"name":"A"}},{{"body":{clear},"quantumYield":0.5,"emission":{EMISSION},"name":"old"}}]}}}}"#
+    );
+    let r = run(&s, &both, u64::MAX);
+    assert_eq!(
+        r["result"]["emission"]["dyes"],
+        serde_json::json!(["A", "old"])
+    );
 }

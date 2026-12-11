@@ -542,39 +542,64 @@ that is not true or false, besides what it throws for every kind.
 
 ## fluorescence
 
-What a dye in the scene absorbs of the excitation, what it emits, and what
-of that emission each detector receives through the real optics, beside the
-excitation that reaches each detector directly.
+What the dyes in the scene absorb of the excitation, what they emit, and
+what of that emission each detector receives through the real optics, beside
+the excitation that reaches each detector directly.
 
 ```json
 {"kind": "fluorescence", "rays": 64000, "passes": 16, "params": {
-  "dyes": [{"name": "FITC", "body": 5, "quantumYield": 0.92,
-            "emission": {"lambdaUm": [0.51, 0.52, 0.53, 0.54, 0.55],
-                         "weight": [0.6, 1.0, 0.8, 0.5, 0.25]}}],
   "voxels": [16, 16, 16], "emissionShare": 0.5}}
 ```
 
+The dyes are in the scene: a body whose absorption is `Dyes` holds them, each
+with its concentration, its ε and absorption curve, and, if it fluoresces,
+its quantum yield and emission spectrum
+([ocanvas-format-v3.md](ocanvas-format-v3.md), "Dyes in a body"). With no
+`dyes` in the request the job takes every dye with a quantum yield in every
+body.
+
 | Field | Meaning |
 |---|---|
-| `dyes` | The dyes, at least one. Each fills a body of the scene. |
-| `dyes[].body` | The body, by object id. What it absorbs is its own absorption model: for a dye, `ln 10 · ε(λ) · c` per mm. A body with none is refused. |
-| `dyes[].quantumYield` | Watts emitted per watt absorbed, in (0, 1]. |
-| `dyes[].emission` | `{"lambdaUm": [...], "weight": [...]}`: the relative power emitted at each wavelength, as many weights as wavelengths, at least one, none below 0 and not all 0. Several wavelengths are a continuous spectrum: each emitted ray draws one, as often as its weight says. |
-| `dyes[].name` | Its name, unique in the request (optional; the body's label, or `body <id>`). |
+| `dyes` | Optional. Absent: every dye in the scene that fluoresces. Given: at least one entry, each a pick or a dye of its own (below). |
+| `dyes[].body` | A pick: the dyes in this body, by object id. A dye of its own: the body it fills. |
+| `dyes[].name` | A pick: the dye of this name. A dye of its own: its name in the result, unique in the request (optional; the body's label, or `body <id>`). |
+| `dyes[].quantumYield` | A dye of its own: photons emitted per photon absorbed, in (0, 1]. |
+| `dyes[].emission` | A dye of its own: `{"lambdaUm": [...], "weight": [...]}`, the relative number of photons emitted at each wavelength, each sample one band: as many weights as wavelengths, at least one, wavelengths increasing, none below 0 and not all 0. Several wavelengths are a continuous spectrum: each emitted ray draws one, as often as its power says. |
 | `voxels` | The grid the absorbed light is binned on before it is emitted again: one count for every axis, or `[x, y, z]`, over the body's world bounding box; 1 to 1024 along an axis and 65,536 in all (optional; 16 a side). |
 | `emissionShare` | The share of `rays` the emission traces take, strictly between 0 and 1 (optional; ½). |
 
-The dyes are given in the request, not in the scene file: a scene holds a
-body and its absorption, and the request says which bodies fluoresce and how.
+**A pick** gives `body`, `name` or both, and takes every dye of the scene
+with a quantum yield that matches. Picks may overlap; a dye is taken once.
+
+**A dye of its own** is the older form, kept for a client that still writes
+it: `body`, `quantumYield` and `emission` all given, on a body whose
+absorption is not `Dyes`. The body's whole absorption is the dye's (for a
+dye, `ln 10 · ε(λ) · c` per mm, as a `Tabulated` model). The job runs it
+under the same rules as a dye in the scene, so `quantumYield` counts photons
+and `emission` photons: its numbers differ from the older job's by the
+photon energy below. Both forms may stand in one request; a body that holds
+its dyes in the scene refuses a dye of its own.
 
 ### The physics
 
-Excitation light enters a dye body. The dye absorbs it along its excitation
-spectrum, by Beer–Lambert with the body's absorption. Each absorbed watt
-gives `quantumYield` watts of emission, at the point of absorption, the same
-in every direction over 4π, unpolarized, with the dye's emission spectrum.
-That emission is traced on through the optics like any other light: lenses,
-filters, dichroics, stops and the camera.
+Excitation light enters a dye body. The body absorbs it by Beer–Lambert with
+its absorption `α(λ)`, and of what it absorbs at `λ`, dye `k` takes the share
+`α_k(λ) / α(λ)`; the background takes the rest. The background, and a dye
+without a quantum yield, emit nothing.
+
+A dye emits `quantumYield` photons per photon it absorbs. Of power `P`
+absorbed at `λ_abs` it emits
+
+`quantumYield · Σ(P · λ_abs) · Σ_i p_i / λ_i`
+
+watts, with `p` its emission's photon spectrum normalized to sum 1: each
+photon emitted at `λ_i` carries `λ_abs / λ_i` of the energy of the photon
+absorbed. With FPbase's spectra that is 7.0% below `quantumYield` times the
+power for EGFP excited at 488 nm, and 16.4% below for DAPI at 405 nm. The
+light starts at the point of absorption, the same in every direction over
+4π, unpolarized, with the power spectrum `p_i / λ_i`, normalized. It is
+traced on through the optics like any other light: lenses, filters,
+dichroics, stops and the camera.
 
 ### Two stages, and why they are one trace
 
@@ -592,8 +617,9 @@ tracing the two apart, as below, have the same expectation:
    becomes a scene of its own: the scene with its sources replaced by one
    point source per lit voxel, at the flux-weighted centroid of what the
    voxel absorbed, emitting over the whole sphere (a cone of half-angle π),
-   with the dye's spectrum and a flux of what the voxel absorbed times the
-   quantum yield. The excitation sources are not in it. The rays a pass of
+   with the dye's power spectrum and the flux the rule above gives the
+   voxel's absorption, each deposit at its own wavelength. The excitation
+   sources are not in it. The rays a pass of
    a dye gets go to its voxels by power, at least one each and a square
    number each, so every ray carries about the same flux and each voxel's
    directions are a full stratified grid of the sphere.
@@ -671,10 +697,13 @@ change how the kernel deposits.
 
 ### The result
 
-- `dyes`: per dye its `name`, `body`, `label`, `quantumYield`, and
-  - `absorbed`: the excitation power it absorbed (W);
-  - `emitted`: the emission power launched, `quantumYield × absorbed` pass
-    by pass;
+- `dyes`: per dye its `name` (the dye's own, with ` (<body id>)` added
+  when two bodies hold one name), `body`, `label`, `dye` (its name in the
+  body, `null` for a dye of its own), `quantumYield`, and
+  - `absorbed`: the excitation power it absorbed (W), its share of the
+    body's;
+  - `emitted`: the emission power launched,
+    `quantumYield · Σ(absorbed · λ_abs) · Σ_i p_i / λ_i` pass by pass;
   - `bySource`: per source its `source` id, what it `absorbed` of that
     source, and `lines`, by wavelength bin (`lambdaUm`, `meanLambdaUm`,
     `absorbed`);
@@ -715,9 +744,9 @@ beside the slab (3), 16,000 rays in 4 passes, `"voxels": [4, 8, 8]`:
   "emission": {"rays": 8126, "raysPerPass": 2031, "traces": 4, "voxelSources": 256, "dyes": 1},
   "stderrIncludesExcitation": true},
 "result": {
-  "dyes": [{"name": "dye", "body": 1, "label": "", "quantumYield": 0.8,
+  "dyes": [{"name": "dye", "body": 1, "label": "", "dye": null, "quantumYield": 0.8,
             "absorbed": {"value": 0.32967995, "stderr": 0.0},
-            "emitted":  {"value": 0.26374396, "stderr": 4.8e-17},
+            "emitted":  {"value": 0.23405152, "stderr": 3.0e-17},
             "bySource": [{"source": 0, "absorbed": {"value": 0.32967995, "stderr": 0.0},
                           "lines": [{"lambdaUm": 0.4875, "meanLambdaUm": 0.488,
                                      "absorbed": {"value": 0.32967995, "stderr": 0.0}}]}],
@@ -726,18 +755,18 @@ beside the slab (3), 16,000 rays in 4 passes, `"voxels": [4, 8, 8]`:
   "sources": [{"source": 0, "rays": 8000, "launched": 1.0}],
   "detectors": [
     {"detector": 2, "label": "",
-     "emission": {"flux":   {"value": 0.0045776, "stderr": 0.00039},
-                  "signal": {"value": 0.0045776, "stderr": 0.00039}, "hits": 142,
+     "emission": {"flux":   {"value": 0.0040623, "stderr": 0.00035},
+                  "signal": {"value": 0.0040623, "stderr": 0.00035}, "hits": 142,
                   "lines": [{"lambdaUm": 0.5425, "meanLambdaUm": 0.54,
-                             "flux": {"value": 0.0011988, "stderr": 0.00028}}, ...]},
+                             "flux": {"value": 0.0010940, "stderr": 0.00022}}, ...]},
      "excitation": {"flux":   {"value": 0.67032, "stderr": 0.0},
                     "signal": {"value": 0.67032, "stderr": 0.0}, "hits": 8000}},
     {"detector": 3, "label": "",
-     "emission": {"flux": {"value": 0.017625, "stderr": 0.00068}, ...},
+     "emission": {"flux": {"value": 0.015641, "stderr": 0.00060}, ...},
      "excitation": {"flux": {"value": 0.0, "stderr": 0.0}, ...}}],
   "emission": {"dyes": ["dye"], "detectors": [2, 3],
-               "flux": [[{"value": 0.0045776, "stderr": 0.00039},
-                         {"value": 0.017625,  "stderr": 0.00068}]],
+               "flux": [[{"value": 0.0040623, "stderr": 0.00035},
+                         {"value": 0.015641,  "stderr": 0.00060}]],
                "signal": [[...]]},
   "excitation": {"sources": [0], "detectors": [2, 3],
                  "flux": [[{"value": 0.67032, "stderr": 0.0},
@@ -748,20 +777,37 @@ beside the slab (3), 16,000 rays in 4 passes, `"voxels": [4, 8, 8]`:
 
 The slab absorbs 1 − e^−0.4 = 0.32968 of the beam, and passes the rest to
 the camera as leak; the beam is even and the slab flat, so neither has
-noise.
+noise. The request defines the dye (the older form), with photons 1 : 2 : 1
+at 0.54, 0.55 and 0.56 µm: it emits 0.8 · 0.32968 · 0.488 ·
+(0.25/0.54 + 0.5/0.55 + 0.25/0.56) = 0.23405, 0.8874 of the yield times
+the power.
 
-`analysisBegin` also throws for no dyes, a dye on a body the scene does not
-have or one named twice, a body that absorbs nothing, a quantum yield out
-of (0, 1], an emission spectrum that is not as above, two dyes of one name,
-a voxel grid out of its limits, an `emissionShare` not strictly between 0
-and 1, or a scene with no detector.
+`analysisBegin` also throws for no dye to trace (none in the scene and none
+in the request, or `"dyes": []`), a pick that matches no dye of the scene
+(and says so when the dye it names absorbs only), a pick that names neither
+a body nor a dye, a dye of its own on a body the scene does not have, on a
+body that holds its dyes, on a body that absorbs nothing, or on a body named
+twice, a dye of its own without both a quantum yield in (0, 1] and an
+emission spectrum as above, two dyes of one name, a voxel grid out of its
+limits, an `emissionShare` not strictly between 0 and 1, or a scene with no
+detector.
 
 ### What is checked
 
 - Stepping one ray, 37, 1000 or all at once gives the same JSON.
 - What a dye absorbed equals the kernel's bulk deposit in it, tracing the
   source alone at the same rays, to the bit; what it emits is the quantum
-  yield times that, in value and in error, to rounding.
+  yield times that times `λ_abs · Σ p_i / λ_i`, in value and in error, to
+  rounding.
+- One emission line: a dye absorbing 0.32968 at 488 nm with quantum yield
+  0.6 and its line at 520 nm emits 0.6 · 0.32968 · 0.488/0.52 = 0.18564,
+  whether the scene holds it or the request defines it.
+- With no list, the job takes every dye of the scene with a quantum yield:
+  in a slab with two such dyes, a stain and a background (0.3, 0.1, 0.2 and
+  0.05 per mm), each dye absorbs its share `α_k / α` of `1 − e^−0.65`
+  exactly, the stain's share emits nothing, and the camera's leak is
+  `e^−0.65`. Picks by body, by name and by both take the dyes they name;
+  two bodies holding one name stay two dyes.
 - A slab 1 mm thick in a collimated beam absorbs `1 − exp(−αd)`, for α of
   0.05, 0.4 and 2 per mm, and the rest reaches the camera as leak.
 - A dye 0.2 mm across, five detectors around it 20 mm off: each catches

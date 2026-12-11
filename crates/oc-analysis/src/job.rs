@@ -231,9 +231,8 @@ impl AnalysisJob {
             Kind::Uniformity(p) => Analysis::Uniformity(Uniformity::new(&traced, p, passes)?),
             Kind::Budget(p) => Analysis::Budget(Budget::new(&traced, p, passes)?),
             Kind::Fluorescence(p) => {
-                // Each dye's share of the emission rays of a pass.
-                let each = (emission_per_pass / p.dyes.len().max(1) as u64).max(1);
-                Analysis::Fluorescence(Fluorescence::new(&traced, p, passes, each)?)
+                // Split across its dyes, which the scene may name.
+                Analysis::Fluorescence(Fluorescence::new(&traced, p, passes, emission_per_pass)?)
             }
         };
         let cfg = TraceConfig3 {

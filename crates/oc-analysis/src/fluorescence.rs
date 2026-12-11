@@ -407,9 +407,20 @@ impl Fluorescence {
                     let model = &scene.bodies[i].absorption;
                     let d = &model.dyes()[k];
                     shares.entry(i).or_insert_with(|| model.clone());
+                    // Checked when the scene loads; a scene built in code
+                    // and never validated is told here rather than trusted.
                     let (Some(qy), Some(power)) = (d.quantum_yield, d.emission_power()) else {
-                        unreachable!("a dye that fluoresces has a quantum yield and an emission")
+                        return Err(bad(format!(
+                            "dye {:?} in body {} has no valid emission spectrum",
+                            d.name, scene.bodies[i].common.id.0
+                        )));
                     };
+                    if !(qy.is_finite() && qy > 0.0 && qy <= 1.0) {
+                        return Err(bad(format!(
+                            "the quantum yield of dye {:?} in body {} must be in (0, 1] photons per photon, not {qy}",
+                            d.name, scene.bodies[i].common.id.0
+                        )));
+                    }
                     (
                         i,
                         Some((k, d.name.clone())),
@@ -426,14 +437,14 @@ impl Fluorescence {
                         ));
                     };
                     let body = body_of(id)?;
-                    if dyes.iter().any(|d| d.body == body) {
-                        return Err(bad(format!("body {id} is named as two dyes")));
-                    }
                     let b = &scene.bodies[body];
                     if matches!(b.absorption, AbsorptionModel::Dyes { .. }) {
                         return Err(bad(format!(
                             "body {id} holds its dyes in the scene: pick them by body or name, without quantumYield and emission"
                         )));
+                    }
+                    if dyes.iter().any(|d| d.body == body) {
+                        return Err(bad(format!("body {id} is named as two dyes")));
                     }
                     if matches!(b.absorption, AbsorptionModel::None) {
                         return Err(bad(format!(

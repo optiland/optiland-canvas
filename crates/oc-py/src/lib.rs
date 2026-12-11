@@ -207,7 +207,8 @@ fn scene3_sequence(
 /// What the axial ray of `source_id` brings to each detector, and leaves in
 /// each body's bulk, at each of `lambdas_um`, unit launch flux. Returns a JSON
 /// list of `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
-/// "bodies": [{"body", "absorbed"}]}`.
+/// "bodies": [{"body", "absorbed"}]}`; a body that holds dyes also lists
+/// `"dyes": [{"name", "absorbed"}]`, each dye's share of what it absorbed.
 ///
 /// Raises `ValueError` when the document does not parse, the source is
 /// unknown, or a wavelength is not a positive number.

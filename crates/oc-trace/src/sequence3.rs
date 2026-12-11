@@ -337,11 +337,17 @@ pub struct AxialThroughput3 {
     pub detectors: Vec<(DetectorId, f64, f64)>,
     /// `(body, absorbed flux)` for each body whose bulk absorbed some of it.
     pub bodies: Vec<(BodyId, f64)>,
+    /// `(body, dye name, absorbed flux)` for each dye of each body in
+    /// `bodies` that holds dyes ([`oc_core::scene3::AbsorptionModel::Dyes`]), in the body's
+    /// order: the dye's share `α_k(λ) / α(λ)` of what the body absorbed. The
+    /// background takes the rest.
+    pub dyes: Vec<(BodyId, String, f64)>,
 }
 
 impl AxialThroughput3 {
     /// `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
-    /// "bodies": [{"body", "absorbed"}]}`.
+    /// "bodies": [{"body", "absorbed"}]}`; a body that holds dyes also has
+    /// `"dyes": [{"name", "absorbed"}]`.
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::json!({
             "lambdaUm": self.lambda_um,
@@ -349,7 +355,19 @@ impl AxialThroughput3 {
                 .map(|(d, flux, signal)| serde_json::json!({"detector": d.raw(), "flux": flux, "signal": signal}))
                 .collect::<Vec<_>>(),
             "bodies": self.bodies.iter()
-                .map(|(b, absorbed)| serde_json::json!({"body": b.raw(), "absorbed": absorbed}))
+                .map(|(b, absorbed)| {
+                    let mut entry = serde_json::json!({"body": b.raw(), "absorbed": absorbed});
+                    let dyes: Vec<serde_json::Value> = self
+                        .dyes
+                        .iter()
+                        .filter(|(body, _, _)| body == b)
+                        .map(|(_, name, absorbed)| serde_json::json!({"name": name, "absorbed": absorbed}))
+                        .collect();
+                    if !dyes.is_empty() {
+                        entry["dyes"] = serde_json::Value::Array(dyes);
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>(),
         })
     }
@@ -362,7 +380,8 @@ pub fn throughput_json(rows: &[AxialThroughput3]) -> String {
 
 /// What the axial ray of `source` does at each of `lambdas_um`: the flux it
 /// brings to each detector, with the detector's signal, and the flux each
-/// body's bulk absorbs from it. Unit launch flux, ghosts off, every split's
+/// body's bulk absorbs from it, and each dye of a body with dyes its share of
+/// that. Unit launch flux, ghosts off, every split's
 /// arms followed, as the extraction traces: one ray for each wavelength, so
 /// the numbers carry no sampling noise. A probe detector counts each crossing.
 ///
@@ -416,10 +435,23 @@ pub fn axial_throughput3(
                     None => bodies.push((id, absorbed)),
                 }
             }
+            // The ray keeps its wavelength, so what a body absorbed is shared
+            // out at that one wavelength.
+            let mut dyes = Vec::new();
+            for (id, absorbed) in &bodies {
+                let Some(b) = scene.bodies.iter().find(|b| b.id() == *id) else {
+                    continue;
+                };
+                let shares = b.absorption.dye_shares(lambda).unwrap_or_default();
+                for (d, share) in b.absorption.dyes().iter().zip(shares) {
+                    dyes.push((*id, d.name.clone(), absorbed * share));
+                }
+            }
             Ok(AxialThroughput3 {
                 lambda_um: lambda,
                 detectors,
                 bodies,
+                dyes,
             })
         })
         .collect()
@@ -820,6 +852,76 @@ mod tests {
         // and what enters is the launch less the front face's reflection.
         let bulk = 1.0 - (-0.4_f64).exp();
         assert!(absorbed > 0.9 * bulk && absorbed <= bulk + 1e-9, "absorbed {absorbed}, bulk {bulk}");
+    }
+
+    /// A slab with two dyes and a background: each dye gets its share
+    /// `α_k / α` of what the slab absorbs, at the ray's own wavelength.
+    #[test]
+    fn throughput_shares_a_body_s_absorption_among_its_dyes() {
+        use oc_core::id::LayerId;
+        use oc_core::material::Material;
+        use oc_core::scene3::{
+            AbsorptionModel, Body3, Dye, DyeCurve, ObjectCommon, SolidGeometry3, SurfaceProps3,
+        };
+        let curve = |l: &[f64], v: &[f64]| DyeCurve {
+            lambda_um: l.to_vec(),
+            value: v.to_vec(),
+        };
+        let dye = |name: &str, conc_um: f64, peak: f64| Dye {
+            name: name.into(),
+            source: None,
+            concentration_um: conc_um,
+            epsilon_per_m_cm: 50_000.0,
+            absorption: curve(&[peak - 0.05, peak, peak + 0.05], &[0.0, 1.0, 0.0]),
+            quantum_yield: None,
+            emission: None,
+        };
+        let model = AbsorptionModel::Dyes {
+            background: Some(Box::new(AbsorptionModel::Constant { alpha_per_mm: 0.02 })),
+            dyes: vec![dye("A", 400.0, 0.50), dye("B", 200.0, 0.55)],
+        };
+        let mut s = Scene3::new();
+        let id = s.alloc_object_id();
+        s.bodies.push(Body3 {
+            common: ObjectCommon::new(id, LayerId(0)),
+            geometry: SolidGeometry3::Box {
+                half_extents_mm: Vec3::new(0.5, 5.0, 5.0),
+            },
+            // Index 1: the faces neither reflect nor bend.
+            material: Material::AbbePoint { nd: 1.0, vd: 50.0 },
+            absorption: model.clone(),
+            surface: SurfaceProps3::default(),
+            priority: 0,
+        });
+        let src = beam(&mut s, Vec3::new(-20.0, 0.0, 0.0));
+        s.add_area_detector(Vec3::new(20.0, 0.0, 0.0), -Vec3::X, 10.0, 10.0, [4, 4]);
+
+        let rows = axial_throughput3(&s, src, &[0.52, 0.65], 0).unwrap();
+        // At 0.52 µm both dyes absorb: the 1 mm slab takes 1 − e^(−α).
+        let row = &rows[0];
+        let alpha = model.sample(0.52).unwrap();
+        let (_, absorbed) = row.bodies[0];
+        assert!(
+            (absorbed - (1.0 - (-alpha).exp())).abs() < 1e-9,
+            "{absorbed}"
+        );
+        let shares = model.dye_shares(0.52).unwrap();
+        assert_eq!(row.dyes.len(), 2);
+        for ((body, name, got), (want_name, share)) in
+            row.dyes.iter().zip(["A", "B"].iter().zip(&shares))
+        {
+            assert_eq!((body.raw(), name.as_str()), (id.0, *want_name));
+            assert!((got - absorbed * share).abs() < 1e-15, "{name}: {got}");
+        }
+        // The background takes the rest.
+        let dyes: f64 = row.dyes.iter().map(|d| d.2).sum();
+        assert!((absorbed - dyes - absorbed * 0.02 / alpha).abs() < 1e-12);
+        // At 0.65 µm only the background absorbs: each dye reads zero.
+        assert!(rows[1].dyes.iter().all(|d| d.2 == 0.0) && rows[1].dyes.len() == 2);
+        let json: serde_json::Value = serde_json::from_str(&throughput_json(&rows)).unwrap();
+        let entry = &json[0]["bodies"][0];
+        assert_eq!(entry["dyes"][1]["name"], "B");
+        assert!((entry["dyes"][1]["absorbed"].as_f64().unwrap() - row.dyes[1].2).abs() < 1e-15);
     }
 
     #[test]

@@ -148,7 +148,9 @@ def scene3_axial_throughput(
     """What the axial ray of ``source_id`` brings to each detector (flux, and
     signal with the detector's QE) and leaves in each body's bulk, at each of
     ``lambdas_um``, for unit launch flux: one dict per wavelength,
-    ``{"lambdaUm", "detectors": [...], "bodies": [...]}``."""
+    ``{"lambdaUm", "detectors": [...], "bodies": [...]}``. A body that holds
+    dyes also lists ``"dyes": [{"name", "absorbed"}]``, each dye's share of
+    what the body absorbed."""
     return json.loads(
         _native.scene3_axial_throughput(
             _as_ocanvas_json(scene), source_id, list(lambdas_um), revision

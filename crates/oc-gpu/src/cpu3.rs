@@ -1046,7 +1046,7 @@ fn region_optics(scene: &GpuScene3, p: Vec3, lambda: f32) -> (f32, f32) {
         }
     }
     match best {
-        Some(b) if b.surface != SURF_ABSORBER => (b.index(lambda), b.alpha_per_mm),
+        Some(b) if b.surface != SURF_ABSORBER => (b.index(lambda), b.alpha_at(lambda)),
         _ => (scene.ambient, 0.0),
     }
 }

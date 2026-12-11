@@ -130,7 +130,8 @@ fn shader3_structs_match_buffers3() {
             z_min,
             z_max,
             dp,
-            _pad,
+            alpha_tab_start,
+            alpha_tab_count,
         }),
     );
     assert_struct(

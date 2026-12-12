@@ -18,11 +18,16 @@
 //!
 //! The analyses this build runs are [`request::KINDS`].
 //!
+//! The live view's dye light ([`dye_light`]) is a picture, not an analysis:
+//! it emits by the same rule as the `fluorescence` analysis ([`emission`]),
+//! from the absorption the settled view's own trace records.
+//!
 //! [ADR 0003]: ../../docs/architecture/adr/0003-analysis-crate.md
 
 mod budget;
 mod channels;
 mod detector_stats;
+pub mod dye_light;
 pub mod emission;
 mod fluorescence;
 mod focus;
@@ -31,6 +36,7 @@ pub mod request;
 pub mod stats;
 mod uniformity;
 
+pub use dye_light::{light_tag, DyeLight, DyeLightBins, LightDye};
 pub use job::{launch_count, sampled_for, source_alone, AnalysisJob, Progress};
 pub use fluorescence::{DEFAULT_VOXELS, MAX_VOXELS};
 pub use request::{AnalysisRequest, BudgetParams, ChannelSpec, ChannelsParams, DetectorStatsParams, DyeSpec, EmissionSpectrum, FluorescenceParams, Kind, UniformityParams, UniformityTarget, Voxels, DEFAULT_PASSES, KINDS, MAX_PASS_RAYS};

@@ -51,6 +51,8 @@ mod coating_ui;
 mod grating_ui;
 // The analysis job (ADR 0003): `oc-analysis` stepped from a worker.
 mod analysis_ui;
+// The light the dyes emit, in the settled 3D picture.
+mod dye_light_ui;
 
 /// The Fresnel lens: add one, read its recipe, rebuild it from an edited one.
 mod fresnel;
@@ -176,12 +178,18 @@ pub struct Canvas {
     reference: std::cell::RefCell<Option<Reference3>>,
     /// A reference being traced a batch at a time ([`Canvas::reference_step`]),
     /// and what it is for.
-    reference_job: std::cell::RefCell<Option<(ReferenceKey, oc_trace::TraceJob3)>>,
+    reference_job: std::cell::RefCell<Option<RefJob>>,
     /// This worker's share of a reference a pool of workers traces
     /// ([`Canvas::pool_prepare`]).
     pool: std::cell::RefCell<Option<Pool3>>,
     /// The analysis job in hand ([`Canvas::analysis_begin`]).
     analysis: std::cell::RefCell<analysis_ui::AnalysisSlot>,
+    /// Whether the settled 3D picture also draws the light the dyes emit
+    /// ([`Canvas::set_dye_light`]). Off by default.
+    dye_light: bool,
+    /// The last [`Canvas::trace_world_3d`] picture: its tags, and its dye
+    /// light when it drew one.
+    world: std::cell::RefCell<dye_light_ui::WorldPicture>,
 }
 
 /// One f64 reference trace, and what it was traced for.
@@ -192,6 +200,18 @@ struct Reference3 {
     /// its numbers: each block's segments stayed with the worker that traced
     /// them, which drew them into the picture.
     pictured: bool,
+    /// The light its dyes emit: what they absorbed in it, binned as it was
+    /// traced, and once drawn the dye light itself. `None` for a reference
+    /// traced with the dye light off, which recorded no absorption.
+    dye: Option<dye_light_ui::DyeState>,
+}
+
+/// A reference being traced a batch at a time: what it is for, and, with the
+/// dye light on, what its dyes absorb, binned as it goes.
+struct RefJob {
+    key: ReferenceKey,
+    job: oc_trace::TraceJob3,
+    dye: Option<dye_light_ui::DyeBinning>,
 }
 
 /// One worker's share of a reference traced by a pool of workers: the scene
@@ -269,6 +289,8 @@ impl Canvas {
             reference_job: std::cell::RefCell::new(None),
             pool: std::cell::RefCell::new(None),
             analysis: Default::default(),
+            dye_light: false,
+            world: Default::default(),
         }
     }
 
@@ -361,23 +383,30 @@ impl Canvas {
     /// return to its event loop between batches and drop the trace when a
     /// newer scene arrives. Returns the number of launch rays; 0 with no 3D
     /// scene, or when the reference of this scene is already traced.
+    ///
+    /// With the dye light on ([`Canvas::set_dye_light`]) and a dye that
+    /// fluoresces in the scene, the trace also records what the dyes absorb,
+    /// for the dye light; a reference traced with the dye light off has none
+    /// of that, so this begins it again (its numbers come out the same).
     #[wasm_bindgen(js_name = referenceBegin)]
     pub fn reference_begin(&self) -> u32 {
         let Some(scene) = &self.scene3 else {
             return 0;
         };
         let key = self.reference_key();
+        let binned = self.wants_dye_deposits(scene);
         if self
             .reference
             .borrow()
             .as_ref()
-            .is_some_and(|r| r.key == key)
+            .is_some_and(|r| r.key == key && (!binned || r.dye.is_some()))
         {
             return 0;
         }
-        let job = self.reference_job(scene);
+        let dye = binned.then(|| dye_light_ui::DyeBinning::new(scene));
+        let job = self.reference_job(scene, dye.as_ref());
         let rays = job.progress().1 as u32;
-        *self.reference_job.borrow_mut() = Some((key, job));
+        *self.reference_job.borrow_mut() = Some(RefJob { key, job, dye });
         rays
     }
 
@@ -391,7 +420,7 @@ impl Canvas {
     pub fn reference_step(&self, rays: u32) -> f64 {
         let key = self.reference_key();
         let mut slot = self.reference_job.borrow_mut();
-        let Some((job_key, job)) = slot.as_mut() else {
+        let Some(rj) = slot.as_mut() else {
             return if self
                 .reference
                 .borrow()
@@ -403,20 +432,37 @@ impl Canvas {
                 0.0
             };
         };
-        if *job_key != key {
+        if rj.key != key {
             *slot = None;
             return 0.0;
         }
-        let done = job.step(rays as usize);
-        let (traced, all) = job.progress();
+        let done = match rj.dye.as_mut() {
+            None => rj.job.step(rays as usize),
+            // What the dyes absorb, binned a batch at a time rather than
+            // held for the whole step; the job is the same however stepped.
+            Some(binning) => {
+                let mut left = (rays as usize).max(1);
+                loop {
+                    let n = left.min(dye_light_ui::DEPOSIT_BATCH);
+                    let done = rj.job.step(n);
+                    binning.take(&mut rj.job);
+                    left -= n;
+                    if done || left == 0 {
+                        break done;
+                    }
+                }
+            }
+        };
+        let (traced, all) = rj.job.progress();
         if !done {
             return traced as f64 / all.max(1) as f64;
         }
-        let (key, job) = slot.take().expect("a job was stepped");
+        let rj = slot.take().expect("a job was stepped");
         *self.reference.borrow_mut() = Some(Reference3 {
-            key,
-            result: std::rc::Rc::new(job.finish()),
+            key: rj.key,
+            result: std::rc::Rc::new(rj.job.finish()),
             pictured: true,
+            dye: rj.dye.map(dye_light_ui::DyeState::binned),
         });
         1.0
     }
@@ -582,6 +628,7 @@ impl Canvas {
             key: p.key,
             result: std::rc::Rc::new(merged),
             pictured: false,
+            dye: None,
         });
         Ok(true)
     }
@@ -2116,31 +2163,38 @@ impl Canvas {
     /// geometry. It is forbidden as the source of any displayed number — flux
     /// totals, centroids, and spot statistics come from the f64 readout APIs
     /// ([`Canvas::first_detector_result_json`] and companions). Empty if no scene.
+    ///
+    /// With the dye light on ([`Canvas::set_dye_light`]), the direct segments,
+    /// exactly as with it off, are followed by the segments of the light the
+    /// dyes emit, in the same layout and colour by wavelength, with flags bit3
+    /// (value 8) set. [`Canvas::trace_world_3d_tags`] tells each segment's
+    /// light source and dye. The dye light is a picture only: every detector
+    /// number stays direct light, and the dye light's numbers come from the
+    /// `fluorescence` analysis.
     #[wasm_bindgen(js_name = traceWorld3D)]
     pub fn trace_world_3d(&self) -> Vec<f32> {
         let Some(scene) = &self.scene3 else {
+            *self.world.borrow_mut() = Default::default();
             return Vec::new();
         };
-        let res = self.reference3_pictured(scene);
+        let res = self.reference3_with(scene, true, self.dye_light);
         let floor = picture_floor(&res.segments);
+        let sources: Vec<oc_core::id::SourceId> = scene.sources.iter().map(|s| s.id).collect();
         let mut out = Vec::with_capacity(res.segments.len() * 11);
+        let mut tags = Vec::with_capacity(res.segments.len());
         for s in res.segments.iter().filter(|s| s.flux_end >= floor) {
-            let flags = (s.flags.tir as u32) * 2 + (s.flags.ghost as u32) * 4;
-            let [r, g, b] = wavelength_um_to_linear(s.lambda_um as f32);
-            out.extend_from_slice(&[
-                s.a.x as f32,
-                s.a.y as f32,
-                s.a.z as f32,
-                s.b.x as f32,
-                s.b.y as f32,
-                s.b.z as f32,
-                r,
-                g,
-                b,
-                s.flux_end as f32,
-                flags as f32,
-            ]);
+            push_world_segment(&mut out, s, 0);
+            tags.push(dye_light_ui::direct_tag(&sources, s));
         }
+        let dye = self.dye_light.then(|| self.dye_stage(scene));
+        if let Some(stage) = &dye {
+            out.reserve(stage.light.segments.len() * 11);
+            for s in &stage.light.segments {
+                push_world_segment(&mut out, s, dye_light_ui::DYE_FLAG);
+            }
+            tags.extend_from_slice(&stage.light.tags);
+        }
+        *self.world.borrow_mut() = dye_light_ui::WorldPicture { tags, dye };
         out
     }
 
@@ -4685,45 +4739,69 @@ impl Canvas {
     /// Traced whole here, it is cut into the same blocks a pool of workers
     /// shares out and added up in the same order, so it gives the same bits.
     fn reference3(&self, scene: &Scene3) -> std::rc::Rc<oc_trace::TraceResult3> {
-        self.reference3_with(scene, false)
+        self.reference3_with(scene, false, false)
     }
 
     /// [`Canvas::reference3`] for a reader of its segments: a reference a
     /// pool added up holds none, and is traced again, whole, for this.
     fn reference3_pictured(&self, scene: &Scene3) -> std::rc::Rc<oc_trace::TraceResult3> {
-        self.reference3_with(scene, true)
+        self.reference3_with(scene, true, false)
     }
 
+    /// The reference, for a reader of its segments (`picture`) or not, and
+    /// for one that also draws the dye light (`dye`): that reader needs what
+    /// the dyes absorbed, which a reference traced with the dye light off
+    /// did not record, so it is traced again for it. With the dye light on,
+    /// any reference traced here records it, binned as the trace goes.
     fn reference3_with(
         &self,
         scene: &Scene3,
         picture: bool,
+        dye: bool,
     ) -> std::rc::Rc<oc_trace::TraceResult3> {
         let key = self.reference_key();
+        let binned = self.wants_dye_deposits(scene);
         if let Some(r) = self.reference.borrow().as_ref() {
-            if r.key == key && (r.pictured || !picture) {
+            if r.key == key && (r.pictured || !picture) && (!(dye && binned) || r.dye.is_some()) {
                 return std::rc::Rc::clone(&r.result);
             }
         }
-        let mut job = self.reference_job(scene);
-        while !job.step(usize::MAX) {}
+        let mut binning = binned.then(|| dye_light_ui::DyeBinning::new(scene));
+        let mut job = self.reference_job(scene, binning.as_ref());
+        match binning.as_mut() {
+            None => while !job.step(usize::MAX) {},
+            Some(b) => {
+                while !job.step(dye_light_ui::DEPOSIT_BATCH) {
+                    b.take(&mut job);
+                }
+                b.take(&mut job);
+            }
+        }
         let result = std::rc::Rc::new(job.finish());
         *self.reference.borrow_mut() = Some(Reference3 {
             key,
             result: std::rc::Rc::clone(&result),
             pictured: true,
+            dye: binning.map(dye_light_ui::DyeState::binned),
         });
         result
     }
 
     /// The reference trace of `scene`: its numbers at the analysis ray
-    /// count, its picture at the scene's own.
-    fn reference_job(&self, scene: &Scene3) -> oc_trace::TraceJob3 {
+    /// count, its picture at the scene's own; recording what the dyes absorb
+    /// when `dye` bins it.
+    fn reference_job(
+        &self,
+        scene: &Scene3,
+        dye: Option<&dye_light_ui::DyeBinning>,
+    ) -> oc_trace::TraceJob3 {
+        let cfg = TraceConfig3 {
+            deposit_bodies: dye.map_or([0, 0], dye_light_ui::DyeBinning::deposit_bodies),
+            ..self.reference_cfg()
+        };
         match self.analysis_scene(scene) {
-            Some((more, passes)) => {
-                oc_trace::TraceJob3::with_passes(more, passes, Some(scene), self.reference_cfg())
-            }
-            None => oc_trace::TraceJob3::new(scene.clone(), self.reference_cfg()),
+            Some((more, passes)) => oc_trace::TraceJob3::with_passes(more, passes, Some(scene), cfg),
+            None => oc_trace::TraceJob3::new(scene.clone(), cfg),
         }
     }
 
@@ -4962,6 +5040,26 @@ fn pack_projected_segments<'a>(
 /// The flux below which a segment is left out of the exact picture.
 fn picture_floor(segments: &[oc_trace::Segment3]) -> f64 {
     PICTURE_FLOOR * segments.iter().map(|s| s.flux_end).fold(0.0, f64::max)
+}
+
+/// One segment in the [`Canvas::trace_world_3d`] layout, its flags with
+/// `more` added (the dye light's bit).
+fn push_world_segment(out: &mut Vec<f32>, s: &oc_trace::Segment3, more: u32) {
+    let flags = (s.flags.tir as u32) * 2 + (s.flags.ghost as u32) * 4 + more;
+    let [r, g, b] = wavelength_um_to_linear(s.lambda_um as f32);
+    out.extend_from_slice(&[
+        s.a.x as f32,
+        s.a.y as f32,
+        s.a.z as f32,
+        s.b.x as f32,
+        s.b.y as f32,
+        s.b.z as f32,
+        r,
+        g,
+        b,
+        s.flux_end as f32,
+        flags as f32,
+    ]);
 }
 
 /// The interaction depth cap `D`, auto-sized to the scene. A primary transmitted

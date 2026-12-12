@@ -23,6 +23,7 @@
 mod budget;
 mod channels;
 mod detector_stats;
+pub mod emission;
 mod fluorescence;
 mod focus;
 pub mod job;

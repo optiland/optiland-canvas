@@ -73,7 +73,13 @@ the detector ids (all detectors if absent).
 Per detector: `hits`, `flux` and `signal`. Per line: `lambdaUm`,
 `meanLambdaUm`, `hits`, `flux`, `centroidUv` and `rmsUv`, each axis with its
 standard error. `u` and `v` are the detector's local X and Y, as in the
-[detector readout](detectors.md).
+[detector readout](detectors.md). `bestFocusMm`, with its standard error, is
+how far past the face, along its normal, the line's spot is smallest:
+positive in the direction the light travels, so a beam still converging on
+the face focuses past it. Each ray at `u + s·a` (its slope `a`), the spot's
+variance in `s` is a parabola, least at
+`-(cov(u,a) + cov(v,b)) / (var a + var b)`. It is null for a line whose rays
+are all parallel, which focuses nowhere.
 
 ## What is checked
 
@@ -81,7 +87,8 @@ standard error. `u` and `v` are the detector's local X and Y, as in the
 - The pooled flux, hits and spot sizes equal the reference trace's.
 - A square beam of half-width 5 mm reads an rms of 5/√3 mm and a centroid
   of 0, each within 5 standard errors; a beam that lands whole reads flux 1
-  with no noise.
+  with no noise, and no best focus.
+- A point 50 mm before the face reads a best focus of −50 mm, with no noise.
 - Over 40 seeds the standard error is calibrated: the mean of
   (error / stderr)² stays near the t-distribution's.
 - Cancelling, a scene edit and a ghost toggle drop the job; a bad request

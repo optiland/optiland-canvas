@@ -3,8 +3,9 @@
 //!
 //! For each detector read: the hits, the incident flux and the detected
 //! signal; and for each wavelength bin ([`oc_trace::result3::spectral_bin`])
-//! the hits, the flux, the flux-weighted centroid and the RMS spot size along
-//! each of the face's axes. Each value is the pooled one, from every ray of
+//! the hits, the flux, the flux-weighted centroid, the RMS spot size along
+//! each of the face's axes, and how far past the face the spot is smallest
+//! ([`SpectralSums3::best_focus_mm`]). Each value is the pooled one, from every ray of
 //! every pass, and is exactly what the kernel's own readout gives for the same
 //! rays; each standard error is the spread of the per-pass readings
 //! ([`crate::stats`]). Hit counts are counts of what happened and carry none.
@@ -140,6 +141,7 @@ impl DetectorStats {
             .filter_map(|x| x.centroid().map(|c| [c.x, c.y]))
             .collect();
         let rms: Vec<[f64; 2]> = lit.iter().filter_map(|x| x.rms_uv()).collect();
+        let focus: Vec<f64> = lit.iter().filter_map(|x| x.best_focus_mm()).collect();
         let axis = |v: Option<f64>, from: &[[f64; 2]], a: usize| -> Value {
             match v {
                 Some(v) => json!(Estimate::new(
@@ -158,6 +160,10 @@ impl DetectorStats {
             "flux": Estimate::new(s.flux, &flux),
             "centroidUv": [axis(c.map(|c| c.x), &centroid, 0), axis(c.map(|c| c.y), &centroid, 1)],
             "rmsUv": [axis(r.map(|r| r[0]), &rms, 0), axis(r.map(|r| r[1]), &rms, 1)],
+            // Null for a beam whose rays are all parallel: it focuses nowhere.
+            "bestFocusMm": s
+                .best_focus_mm()
+                .map_or(Value::Null, |v| json!(Estimate::new(v, &focus))),
         })
     }
 }

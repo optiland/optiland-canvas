@@ -147,9 +147,13 @@ pub struct Body3Buf {
     pub z_max: f32,
     /// Sellmeier B/C or Cauchy a/b (6 used, 2 pad).
     pub dp: [f32; 8],
-    /// Pad the struct to a 16-byte (std430 `vec4`) multiple so its array stride
-    /// matches the WGSL side.
-    pub _pad: [f32; 2],
+    /// A body whose attenuation varies with wavelength (its dyes): its table
+    /// of `(lambda_um, alpha_per_mm)` at `verts[alpha_tab_start..]`, held at
+    /// its ends outside; `alpha_tab_count` 0 for the constant `alpha_per_mm`.
+    /// These two keep the struct a 16-byte (std430 `vec4`) multiple, so its
+    /// array stride matches the WGSL side.
+    pub alpha_tab_start: u32,
+    pub alpha_tab_count: u32,
 }
 
 /// A revolved-face record (`verts` arena is not used by these; params are inline).
@@ -459,6 +463,19 @@ fn encode_response(resp: &GpuResponse, verts: &mut Vec<Vert3Buf>) -> Response3Bu
 
 fn pack_body(b: &GpuBody3, verts: &mut Vec<Vert3Buf>, faces: &mut Vec<Face3Buf>) -> Body3Buf {
     let (rot0, rot1, rot2) = cols(&b.rot);
+    // A wavelength-dependent attenuation (a body's dyes) rides in the arena
+    // as `(lambda_um, alpha_per_mm)` pairs; the shader holds it at its ends,
+    // as `GpuBody3::alpha_at` does.
+    let (mut alpha_per_mm, mut alpha_tab_start, mut alpha_tab_count) = (b.alpha_per_mm, 0u32, 0u32);
+    match &b.alpha_curve {
+        Some(Spectral32::Table { lambda, values, .. }) => {
+            alpha_tab_start = verts.len() as u32;
+            verts.extend(lambda.iter().zip(values).map(|(l, v)| [*l, *v]));
+            alpha_tab_count = lambda.len() as u32;
+        }
+        Some(Spectral32::Const(v)) => alpha_per_mm = *v,
+        None => {}
+    }
     let (mut poly_start, mut poly_count) = (0u32, 0u32);
     let (mut z_min, mut z_max) = (0.0f32, 0.0f32);
     let (mut contour_start, mut contour_count) = (0u32, 0u32);
@@ -535,7 +552,7 @@ fn pack_body(b: &GpuBody3, verts: &mut Vec<Vert3Buf>, faces: &mut Vec<Face3Buf>)
         disp: b.disp,
         priority: b.priority,
         index_const: b.index_const,
-        alpha_per_mm: b.alpha_per_mm,
+        alpha_per_mm,
         poly_start,
         poly_count,
         face_start,
@@ -547,7 +564,8 @@ fn pack_body(b: &GpuBody3, verts: &mut Vec<Vert3Buf>, faces: &mut Vec<Face3Buf>)
         dp: [
             b.dp[0], b.dp[1], b.dp[2], b.dp[3], b.dp[4], b.dp[5], 0.0, 0.0,
         ],
-        _pad: [0.0; 2],
+        alpha_tab_start,
+        alpha_tab_count,
     }
 }
 

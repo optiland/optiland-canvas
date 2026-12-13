@@ -451,6 +451,129 @@ fn a_glass_box_matches_f64_for_skew_rays() {
     assert_landing_matches(&scene, &rays);
 }
 
+/// Water with two dyes in it, the first with a jump at each end of its curve.
+fn dye_model() -> oc_core::scene3::AbsorptionModel {
+    use oc_core::scene3::{AbsorptionModel, Dye, DyeCurve};
+    let dye = |name: &str, l: &[f64], v: &[f64], eps: f64, conc: f64| Dye {
+        name: name.into(),
+        source: None,
+        concentration_um: conc,
+        epsilon_per_m_cm: eps,
+        absorption: DyeCurve {
+            lambda_um: l.to_vec(),
+            value: v.to_vec(),
+        },
+        quantum_yield: None,
+        emission: None,
+    };
+    AbsorptionModel::Dyes {
+        background: Some(Box::new(AbsorptionModel::Constant { alpha_per_mm: 0.01 })),
+        dyes: vec![
+            dye("A", &[0.45, 0.488, 0.52], &[0.3, 1.0, 0.2], 55_900.0, 100.0),
+            dye("B", &[0.50, 0.56, 0.60], &[0.0, 1.0, 0.0], 80_000.0, 50.0),
+        ],
+    }
+}
+
+/// A slab of water with dyes: the preview attenuates every ray as the f64
+/// trace does, at the ray's own wavelength: in a dye's band, at the ends of
+/// a curve, where the bands overlap, and outside them all. A constant
+/// attenuation, the old case, alongside.
+///
+/// The preview starts each branch a nudge past the face it leaves (`EPS`,
+/// 1e-4 of the scene's size), so its path in the slab is that much short and
+/// it reads `exp(α · nudge)` more than the reference, for a constant
+/// attenuation as for dyes. The check takes that factor out at the f64
+/// trace's own `α(λ)`, so what it holds the preview to is the attenuation.
+#[test]
+fn a_dye_slab_attenuates_like_f64_at_every_wavelength() {
+    use oc_core::scene3::AbsorptionModel;
+    for model in [AbsorptionModel::Constant { alpha_per_mm: 0.7 }, dye_model()] {
+        let mut scene = Scene3::new();
+        push_body(
+            &mut scene,
+            SolidGeometry3::Box {
+                half_extents_mm: Vec3::new(0.5, 5.0, 5.0),
+            },
+            glass(1.333),
+        );
+        scene.bodies[0].absorption = model.clone();
+        let det = add_rect_detector(
+            &mut scene,
+            Vec3::new(20.0, 0.0, 0.0),
+            -Vec3::X,
+            8.0,
+            8.0,
+            [3, 3],
+        );
+        scene.validate().unwrap();
+        for lambda in [0.40, 0.45, 0.47, 0.488, 0.51, 0.52, 0.53, 0.56, 0.70] {
+            let ray = (
+                Vec3::new(-10.0, 0.3, -0.2),
+                Vec3::new(1.0, 0.05, 0.02).normalize(),
+                lambda,
+            );
+            let f32_segs = assert_tree_geometry_matches(&scene, ray, false);
+            let (emitted, launch) = rays_at(&[ray]);
+            let f64_res = trace3(
+                &scene,
+                &launch,
+                &TraceConfig3 {
+                    ghosts: false,
+                    ..cfg()
+                },
+            );
+            let gpu = GpuScene3::build_with_rays(&scene, &emitted, opts(false));
+            let nudge = 1e-4 * gpu.norm.scale;
+            let k = (model.sample(lambda).unwrap() * nudge).exp();
+            // Before the slab, nothing to take out; in it and after, the factor.
+            for (i, (a, b)) in f64_res.segments.iter().zip(&f32_segs).enumerate() {
+                let want = if i == 0 { a.flux_end } else { a.flux_end * k };
+                assert!(
+                    flux_close(want, b.flux),
+                    "{lambda} µm, seg {i}: f64 {} ({want} nudged) vs f32 {}",
+                    a.flux_end,
+                    b.flux
+                );
+            }
+            assert!(
+                f64_res.segments.len() >= 3,
+                "through the slab to the camera"
+            );
+            let f64_det = f64_res
+                .detectors
+                .iter()
+                .find(|d| d.detector.0 == det.0)
+                .unwrap();
+            let f32_det = cpu3::trace(&gpu, 32);
+            let f32_det = f32_det.detector(det.0).unwrap();
+            assert_eq!(f64_det.hits, f32_det.hits);
+            assert!(
+                flux_close(f64_det.total_incident * k, f32_det.total),
+                "{lambda} µm: camera"
+            );
+        }
+    }
+    // The bake reads as the f64 sum at any wavelength, but within an f32 step
+    // of a curve's end, where the two may stand either side of the jump. f32
+    // interpolation on a steep side is good to about 1e-6 per mm: a sample
+    // missing from the table would be off by 1e-2 or more.
+    let model = dye_model();
+    let table = oc_gpu::scene3::dye_attenuation(&model).unwrap();
+    let ends = [0.45, 0.52, 0.50, 0.60];
+    for i in 0..=4000 {
+        let l = 0.35 + 0.4 * i as f64 / 4000.0;
+        if ends.iter().any(|e| (l - e).abs() < 1e-6) {
+            continue;
+        }
+        let (a, b) = (
+            model.sample(l).unwrap(),
+            table.sample(l as f32).unwrap() as f64,
+        );
+        assert!((a - b).abs() <= 1e-5 * a.max(1.0), "{l}: f64 {a}, f32 {b}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Capability: unsupported geometry is rejected, not approximated (§12.3)
 // ---------------------------------------------------------------------------

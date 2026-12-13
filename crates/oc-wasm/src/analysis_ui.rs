@@ -369,8 +369,9 @@ mod tests {
 
     /// `fluorescence` runs behind the same calls: the canvas's lens, made a
     /// dye, absorbs what the kernel deposits in it under the canvas settings
-    /// and emits its yield of that; a dye that names no body of the scene
-    /// throws and keeps nothing.
+    /// and emits its yield of that in photons, each of the energy of its own
+    /// wavelength; a dye that names no body of the scene throws and keeps
+    /// nothing.
     #[test]
     fn a_fluorescence_job_excites_the_dye_and_traces_its_emission() {
         let mut c = canvas();
@@ -397,7 +398,20 @@ mod tests {
         let d = &r["result"]["dyes"][0];
         let absorbed = d["absorbed"]["value"].as_f64().unwrap();
         let emitted = d["emitted"]["value"].as_f64().unwrap();
-        assert!(absorbed > 0.0 && (emitted - 0.5 * absorbed).abs() < 1e-12 * absorbed);
+        // QY 0.5 photons per photon, half at 0.6 µm and half at 0.62 µm: of
+        // P absorbed at λ, 0.5 · P · λ · (0.5 / 0.6 + 0.5 / 0.62).
+        let p_lambda: f64 = d["bySource"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|by| by["lines"].as_array().unwrap().iter())
+            .map(|l| l["absorbed"]["value"].as_f64().unwrap() * l["meanLambdaUm"].as_f64().unwrap())
+            .sum();
+        let want = 0.5 * p_lambda * (0.5 / 0.6 + 0.5 / 0.62);
+        assert!(
+            absorbed > 0.0 && (emitted - want).abs() < 1e-12 * absorbed,
+            "{emitted} vs {want}"
+        );
         assert!(r["result"]["detectors"][0]["emission"]["flux"]["stderr"].is_number());
         assert!(r["result"]["detectors"][0]["excitation"]["flux"]["value"].as_f64().unwrap() > 0.0);
         assert!(r["sampling"]["emission"]["rays"].as_u64().unwrap() > 0);

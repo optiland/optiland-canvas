@@ -175,10 +175,242 @@ pub enum AbsorptionModel {
         interpolation: Interpolation,
         out_of_range: OutOfRangePolicy,
     },
+    /// Dyes in a medium: `α(λ) = background(λ) + Σ_k ln 10 · ε_k · a_k(λ) · c_k`,
+    /// with `c_k` in mol/L and `α` in `mm⁻¹` (the `cm⁻¹` value over 10).
+    ///
+    /// Of the light the body absorbs at `λ`, dye `k` takes the share
+    /// `α_k(λ) / α(λ)` ([`AbsorptionModel::dye_shares`]) and the background
+    /// the rest. The background emits nothing; a dye with a quantum yield
+    /// emits (the `fluorescence` analysis), a dye without one only absorbs.
+    /// Only a body holds dyes: the ambient medium cannot.
+    Dyes {
+        /// What the medium itself absorbs: `Constant` or `Tabulated`.
+        /// Absent, it absorbs nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Box<AbsorptionModel>>,
+        dyes: Vec<Dye>,
+    },
+}
+
+/// One dye of an [`AbsorptionModel::Dyes`] body: a substance that absorbs,
+/// and, given a quantum yield, emits again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dye {
+    /// Its name, unique in the body.
+    pub name: String,
+    /// Where its data came from, for example `fpbase:egfp`. Provenance only:
+    /// nothing reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Concentration, µmol/L.
+    pub concentration_um: f64,
+    /// The molar extinction coefficient where `absorption` reads 1, its peak,
+    /// in M⁻¹ cm⁻¹.
+    pub epsilon_per_m_cm: f64,
+    /// The relative absorption `ε(λ) / epsilon_per_m_cm`: linear between its
+    /// samples, zero outside them.
+    pub absorption: DyeCurve,
+    /// Photons emitted per photon absorbed, in (0, 1]. Absent: the dye
+    /// absorbs only (a stain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantum_yield: Option<f64>,
+    /// The relative photon spectrum of its emission, each sample a band of
+    /// equal width (an even grid). Given exactly when `quantum_yield` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emission: Option<DyeCurve>,
+}
+
+/// A dye's curve over wavelength: `value[i]` at `lambda_um[i]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DyeCurve {
+    pub lambda_um: Vec<f64>,
+    pub value: Vec<f64>,
+}
+
+impl Dye {
+    /// `ln 10 · ε · c / 10`: the dye's attenuation where its curve reads 1,
+    /// `mm⁻¹`.
+    pub fn peak_alpha_per_mm(&self) -> f64 {
+        std::f64::consts::LN_10 * self.epsilon_per_m_cm * (self.concentration_um * 1e-6) / 10.0
+    }
+
+    /// The relative absorption at `lambda_um`: linear between the samples,
+    /// zero outside them.
+    pub fn relative_absorption(&self, lambda_um: f64) -> f64 {
+        let c = &self.absorption;
+        if c.lambda_um.len() < 2 || c.lambda_um.len() != c.value.len() {
+            return 0.0;
+        }
+        interp_table(&c.lambda_um, &c.value, lambda_um, OutOfRangePolicy::Zero).unwrap_or(0.0)
+    }
+
+    /// The dye's attenuation at `lambda_um`, `mm⁻¹`.
+    pub fn alpha_per_mm(&self, lambda_um: f64) -> f64 {
+        self.peak_alpha_per_mm() * self.relative_absorption(lambda_um)
+    }
+
+    /// Does the dye emit: has it a quantum yield (and so an emission)?
+    pub fn is_fluorescent(&self) -> bool {
+        self.quantum_yield.is_some() && self.emission.is_some()
+    }
+
+    /// Its emission as power bands, `None` for a dye that absorbs only. See
+    /// [`emission_power_bands`].
+    pub fn emission_power(&self) -> Option<EmissionPower> {
+        let e = self.emission.as_ref()?;
+        self.quantum_yield?;
+        emission_power_bands(&e.lambda_um, &e.value)
+    }
+
+    fn validate(&self, field: &str, object: Option<u64>) -> Result<(), SceneError> {
+        let out = |key: &str, reason: String| SceneError::OutOfRange {
+            object,
+            field: format!("{field}.{key}"),
+            reason,
+        };
+        let non_finite = |key: &str| SceneError::NonFinite {
+            object,
+            field: format!("{field}.{key}"),
+        };
+        let table = |key: &str, reason: &str| SceneError::InvalidTable {
+            field: match object {
+                Some(o) => format!("object {o}: {field}.{key}"),
+                None => format!("{field}.{key}"),
+            },
+            reason: reason.to_string(),
+        };
+        if self.name.trim().is_empty() {
+            return Err(out("name", "is empty: a dye needs a name".into()));
+        }
+        let c = self.concentration_um;
+        if !c.is_finite() {
+            return Err(non_finite("concentration_um"));
+        }
+        if c < 0.0 {
+            return Err(out(
+                "concentration_um",
+                format!("must be at least 0 µM, not {c}"),
+            ));
+        }
+        let e = self.epsilon_per_m_cm;
+        if !e.is_finite() {
+            return Err(non_finite("epsilon_per_m_cm"));
+        }
+        if e <= 0.0 {
+            return Err(out(
+                "epsilon_per_m_cm",
+                format!("must be above 0 M⁻¹ cm⁻¹, not {e}"),
+            ));
+        }
+        let a = &self.absorption;
+        validate_table(&format!("{field}.absorption"), &a.lambda_um, &a.value).map_err(|err| {
+            match err {
+                SceneError::InvalidTable { reason, .. } => table("absorption", &reason),
+                other => other,
+            }
+        })?;
+        if a.value.iter().any(|v| *v < 0.0) {
+            return Err(table("absorption", "a value is negative"));
+        }
+        if a.value.iter().all(|v| *v == 0.0) {
+            return Err(table(
+                "absorption",
+                "is zero everywhere: the dye would absorb nothing",
+            ));
+        }
+        if let Some(q) = self.quantum_yield {
+            if !(q.is_finite() && q > 0.0 && q <= 1.0) {
+                return Err(out(
+                    "quantum_yield",
+                    format!("must be in (0, 1] photons per photon, not {q}"),
+                ));
+            }
+        }
+        match (&self.quantum_yield, &self.emission) {
+            (Some(_), None) => Err(out(
+                "emission",
+                "is missing: a dye with a quantum yield needs its emission spectrum".into(),
+            )),
+            (None, Some(_)) => Err(out(
+                "quantum_yield",
+                "is missing: a dye with an emission spectrum needs its quantum yield (without both, the dye absorbs only)"
+                    .into(),
+            )),
+            (Some(_), Some(em)) => validate_bands(&em.lambda_um, &em.value)
+                .map_err(|reason| table("emission", &reason)),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+/// A photon spectrum turned into power: what [`emission_power_bands`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmissionPower {
+    /// `(λ µm, share of the power)`, the shares summing to 1: `p_i / λ_i`
+    /// normalized, with `p` the photon spectrum.
+    pub bands: Vec<(f64, f64)>,
+    /// `Σ_i p_i / λ_i` with `p` normalized to sum 1, µm⁻¹. A dye that absorbs
+    /// `P` watts at `λ_abs` with quantum yield `q` emits `q · P · λ_abs · this`
+    /// watts: `q` photons per photon, each photon's energy `hc / λ`.
+    pub per_um: f64,
+}
+
+/// A relative photon spectrum, one band per sample (`photons[i]` at
+/// `lambda_um[i]`, any scale), as power: each band's share of the power,
+/// `p_i / λ_i` normalized, and the factor `Σ p_i / λ_i` that turns absorbed
+/// power times its wavelength into emitted power ([`EmissionPower`]). `None`
+/// when the bands are not one positive wavelength each with a weight at or
+/// above 0, not all 0.
+pub fn emission_power_bands(lambda_um: &[f64], photons: &[f64]) -> Option<EmissionPower> {
+    validate_bands(lambda_um, photons).ok()?;
+    let total: f64 = photons.iter().sum();
+    let power: Vec<f64> = lambda_um
+        .iter()
+        .zip(photons)
+        .map(|(l, p)| p / total / l)
+        .collect();
+    let per_um: f64 = power.iter().sum();
+    if !(per_um.is_finite() && per_um > 0.0) {
+        return None;
+    }
+    Some(EmissionPower {
+        bands: lambda_um
+            .iter()
+            .zip(&power)
+            .map(|(l, w)| (*l, w / per_um))
+            .collect(),
+        per_um,
+    })
+}
+
+/// Emission bands: at least one, matched lengths, finite, wavelengths
+/// positive and strictly increasing, weights at or above 0 and not all 0.
+fn validate_bands(lambda_um: &[f64], weight: &[f64]) -> Result<(), String> {
+    if lambda_um.is_empty() || lambda_um.len() != weight.len() {
+        return Err("needs as many values as wavelengths, at least one".into());
+    }
+    if lambda_um.iter().chain(weight).any(|v| !v.is_finite()) {
+        return Err("a sample is not finite".into());
+    }
+    if lambda_um.iter().any(|l| *l <= 0.0) {
+        return Err("wavelength must be positive".into());
+    }
+    if lambda_um.windows(2).any(|w| w[1] <= w[0]) {
+        return Err("wavelengths must be strictly increasing".into());
+    }
+    if weight.iter().any(|w| *w < 0.0) {
+        return Err("a value is negative".into());
+    }
+    if weight.iter().all(|w| *w == 0.0) {
+        return Err("is zero everywhere: the dye would emit nothing".into());
+    }
+    Ok(())
 }
 
 impl AbsorptionModel {
-    pub(crate) fn validate(&self, field: &str) -> Result<(), SceneError> {
+    /// Check the model. `field` names it in an error, `object` the body that
+    /// holds it (`None` for the ambient medium, which cannot hold dyes).
+    pub(crate) fn validate(&self, field: &str, object: Option<u64>) -> Result<(), SceneError> {
         match self {
             Self::None => Ok(()),
             Self::Constant { alpha_per_mm } => {
@@ -212,6 +444,139 @@ impl AbsorptionModel {
                 }
                 Ok(())
             }
+            Self::Dyes { background, dyes } => {
+                let Some(object) = object else {
+                    return Err(SceneError::OutOfRange {
+                        object: None,
+                        field: field.to_string(),
+                        reason: "holds dyes: only a body can".to_string(),
+                    });
+                };
+                if let Some(bg) = background {
+                    let field = format!("{field}.background");
+                    if matches!(**bg, Self::Dyes { .. }) {
+                        return Err(SceneError::OutOfRange {
+                            object: Some(object),
+                            field,
+                            reason: "holds dyes: a background is Constant or Tabulated".to_string(),
+                        });
+                    }
+                    bg.validate(&field, Some(object))?;
+                }
+                for (i, d) in dyes.iter().enumerate() {
+                    let at = format!("{field}.dyes[{i}]");
+                    d.validate(&at, Some(object))?;
+                    if dyes[..i].iter().any(|e| e.name == d.name) {
+                        return Err(SceneError::OutOfRange {
+                            object: Some(object),
+                            field: format!("{at}.name"),
+                            reason: format!("{:?} names two dyes of this body", d.name),
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The dyes of a [`AbsorptionModel::Dyes`] model; none for any other.
+    pub fn dyes(&self) -> &[Dye] {
+        match self {
+            Self::Dyes { dyes, .. } => dyes,
+            _ => &[],
+        }
+    }
+
+    /// For [`AbsorptionModel::Dyes`]: the background's attenuation and each
+    /// dye's at `lambda_um`, `mm⁻¹`; their sum is [`AbsorptionModel::sample`].
+    /// `None` for any other model, or where the background has no value
+    /// (out of its range under [`OutOfRangePolicy::Error`]).
+    pub fn dye_alphas(&self, lambda_um: f64) -> Option<(f64, Vec<f64>)> {
+        let Self::Dyes { background, dyes } = self else {
+            return None;
+        };
+        let bg = match background {
+            Some(b) => b.sample(lambda_um)?,
+            None => 0.0,
+        };
+        Some((bg, dyes.iter().map(|d| d.alpha_per_mm(lambda_um)).collect()))
+    }
+
+    /// For [`AbsorptionModel::Dyes`]: each dye's share of what the body
+    /// absorbs at `lambda_um`, `α_k(λ) / α(λ)`, in the order of its dyes. The
+    /// background takes the rest. Every share is 0 where nothing absorbs.
+    /// `None` as for [`AbsorptionModel::dye_alphas`].
+    pub fn dye_shares(&self, lambda_um: f64) -> Option<Vec<f64>> {
+        let (bg, alphas) = self.dye_alphas(lambda_um)?;
+        let total = alphas.iter().fold(bg, |a, x| a + x);
+        Some(
+            alphas
+                .into_iter()
+                .map(|a| if total > 0.0 { a / total } else { 0.0 })
+                .collect(),
+        )
+    }
+
+    /// The model as one attenuation table, for a reader that knows no dyes
+    /// (the v2 writer): a [`AbsorptionModel::Dyes`] model becomes `α(λ)`
+    /// sampled at every wavelength where a part of it changes slope, with a
+    /// sample one step outside each end of a dye's curve where it drops to
+    /// zero, so linear interpolation of the table is the sum itself. Without
+    /// dyes it is its background. Any other model is returned as it is.
+    pub fn summed(&self) -> AbsorptionModel {
+        let Self::Dyes { background, dyes } = self else {
+            return self.clone();
+        };
+        let bg = background.as_deref().cloned().unwrap_or_default();
+        if dyes.is_empty() {
+            return bg;
+        }
+        // The next f64 either side of a positive wavelength.
+        let up = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let down = |x: f64| f64::from_bits(x.to_bits() - 1);
+        let mut nodes: Vec<f64> = Vec::new();
+        for d in dyes {
+            let xs = &d.absorption.lambda_um;
+            nodes.extend_from_slice(xs);
+            if let (Some(&a), Some(&b)) = (xs.first(), xs.last()) {
+                nodes.push(down(a));
+                nodes.push(up(b));
+            }
+        }
+        let mut policy = OutOfRangePolicy::Clamp;
+        let mut range = (f64::NEG_INFINITY, f64::INFINITY);
+        if let Self::Tabulated {
+            lambda_um,
+            out_of_range,
+            ..
+        } = &bg
+        {
+            nodes.extend_from_slice(lambda_um);
+            policy = *out_of_range;
+            if let (Some(&a), Some(&b)) = (lambda_um.first(), lambda_um.last()) {
+                match out_of_range {
+                    OutOfRangePolicy::Zero => {
+                        nodes.push(down(a));
+                        nodes.push(up(b));
+                    }
+                    // The sum has no value where the background has none.
+                    OutOfRangePolicy::Error => range = (a, b),
+                    OutOfRangePolicy::Clamp => {}
+                }
+            }
+        }
+        nodes.retain(|x| (range.0..=range.1).contains(x));
+        nodes.sort_by(f64::total_cmp);
+        nodes.dedup();
+        let alpha: Vec<f64> = nodes
+            .iter()
+            .map(|&x| self.sample(x).unwrap_or(0.0))
+            .collect();
+        Self::Tabulated {
+            lambda_um: nodes,
+            alpha_per_mm: alpha,
+            interpolation: Interpolation::Linear,
+            out_of_range: policy,
         }
     }
 }
@@ -470,6 +835,7 @@ impl SpectralScalar {
 impl AbsorptionModel {
     /// The attenuation coefficient (`mm⁻¹`) at `lambda_um`, or `None` if out of
     /// range under [`OutOfRangePolicy::Error`]. Absorption-free models return `0`.
+    /// A [`AbsorptionModel::Dyes`] model is its background plus every dye.
     pub fn sample(&self, lambda_um: f64) -> Option<f64> {
         match self {
             Self::None => Some(0.0),
@@ -480,6 +846,13 @@ impl AbsorptionModel {
                 out_of_range,
                 ..
             } => interp_table(xs, alpha_per_mm, lambda_um, *out_of_range),
+            Self::Dyes { background, dyes } => {
+                let bg = match background {
+                    Some(b) => b.sample(lambda_um)?,
+                    None => 0.0,
+                };
+                Some(dyes.iter().fold(bg, |a, d| a + d.alpha_per_mm(lambda_um)))
+            }
         }
     }
 }
@@ -2615,7 +2988,7 @@ impl Scene3 {
         }
         self.env
             .ambient_absorption
-            .validate("env.ambient_absorption")?;
+            .validate("env.ambient_absorption", None)?;
         for (l, w) in &self.env.wavelengths {
             if !l.is_finite() || !w.is_finite() {
                 return Err(SceneError::NonFinite {
@@ -2812,7 +3185,7 @@ impl Scene3 {
                     }
                 }
             }
-            b.absorption.validate("absorption")?;
+            b.absorption.validate("absorption", oid)?;
             b.surface.default.validate("surface.default")?;
             for o in &b.surface.overrides {
                 o.response.validate("surface.override")?;

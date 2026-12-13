@@ -1966,8 +1966,10 @@ impl Canvas {
     /// What the axial ray of `source_id` brings to each detector, and leaves
     /// in each body's bulk, at each of `lambdas_um` (unit launch flux): a JSON
     /// list of `{"lambdaUm", "detectors": [{"detector", "flux", "signal"}],
-    /// "bodies": [{"body", "absorbed"}]}`. Throws when no 3D scene is loaded,
-    /// the source is unknown, or a wavelength is not positive.
+    /// "bodies": [{"body", "absorbed"}]}`; a body that holds dyes also lists
+    /// `"dyes": [{"name", "absorbed"}]`, each dye's share of what it absorbed.
+    /// Throws when no 3D scene is loaded, the source is unknown, or a
+    /// wavelength is not positive.
     #[wasm_bindgen(js_name = axialThroughputJSON)]
     pub fn axial_throughput_json(
         &self,

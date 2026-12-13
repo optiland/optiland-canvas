@@ -53,7 +53,11 @@ struct Body {
     z_min: f32,
     z_max: f32,
     dp: array<f32, 8>,
-    _pad: array<f32, 2>,
+    // A wavelength-dependent attenuation (a body's dyes): `alpha_tab_count`
+    // `(lambda_um, alpha_per_mm)` samples at `verts[alpha_tab_start..]`, held
+    // at its ends; 0 for the constant `alpha_per_mm`.
+    alpha_tab_start: u32,
+    alpha_tab_count: u32,
 };
 
 // A response scalar: the constant `value` when `tab_count == 0`, else
@@ -417,7 +421,11 @@ fn region_optics(p: vec3<f32>, lambda: f32) -> vec2<f32> {
     if (b.surface == SURF_ABSORBER) {
         return vec2<f32>(params.ambient, 0.0);
     }
-    return vec2<f32>(body_index(u32(best), lambda), b.alpha_per_mm);
+    var alpha = b.alpha_per_mm;
+    if (b.alpha_tab_count > 0u) {
+        alpha = sample_spectral(Spectral(0.0, b.alpha_tab_start, b.alpha_tab_count, POLICY_CLAMP), lambda).x;
+    }
+    return vec2<f32>(body_index(u32(best), lambda), alpha);
 }
 
 // ---------------------------------------------------------------------------

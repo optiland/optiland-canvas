@@ -152,11 +152,15 @@ pub struct BudgetParams {
 
 /// `fluorescence`: the dyes in the scene, and how the job splits its work
 /// between exciting them and tracing what they emit.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FluorescenceParams {
-    /// The dyes, at least one; each a body of the scene.
-    pub dyes: Vec<DyeSpec>,
+    /// Which dyes. Absent: every dye with a quantum yield that the scene's
+    /// bodies hold (`AbsorptionModel::Dyes`). Given: at least one entry, each
+    /// picking the scene's dyes by body, name or both, or defining a dye of
+    /// its own (the older form, [`DyeSpec`]).
+    #[serde(default)]
+    pub dyes: Option<Vec<DyeSpec>>,
     /// The grid each dye's absorbed light is binned on before it is
     /// re-emitted: one count for every axis, or `[x, y, z]`, over the body's
     /// world bounding box. [`crate::fluorescence::DEFAULT_VOXELS`] a side when
@@ -187,25 +191,37 @@ impl Voxels {
     }
 }
 
-/// One dye: the body it fills, how much of what it absorbs it emits, and at
-/// which wavelengths. What it absorbs is the body's own absorption model,
-/// `ln 10 · ε(λ) · c` per mm.
+/// One entry of `dyes`.
+///
+/// **A pick** (no `quantumYield`, no `emission`): the dyes with a quantum
+/// yield that the scene holds in body `body`, of name `name`, or both; at
+/// least one of the two, matching at least one dye.
+///
+/// **A dye of its own** (the older form, `body`, `quantumYield` and
+/// `emission` all given): the body's whole absorption, which is not
+/// `Dyes`, is the dye's (`ln 10 · ε(λ) · c` per mm, say), emitting with this
+/// yield and spectrum.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DyeSpec {
     /// The body, by object id.
-    pub body: u64,
-    /// Watts emitted per watt absorbed, in (0, 1].
-    pub quantum_yield: f64,
-    /// The emission spectrum.
-    pub emission: EmissionSpectrum,
-    /// The dye's name, unique in the request; the body's label, or
-    /// `body <id>`, when absent.
+    #[serde(default)]
+    pub body: Option<u64>,
+    /// A dye of its own: photons emitted per photon absorbed, in (0, 1].
+    #[serde(default)]
+    pub quantum_yield: Option<f64>,
+    /// A dye of its own: its emission spectrum.
+    #[serde(default)]
+    pub emission: Option<EmissionSpectrum>,
+    /// A pick: the dye's name in its body. A dye of its own: its name in the
+    /// result, unique in the request; the body's label, or `body <id>`, when
+    /// absent.
     #[serde(default)]
     pub name: Option<String>,
 }
 
-/// A dye's emission spectrum: relative power at each wavelength (µm).
+/// A dye's emission spectrum: the relative number of photons emitted at
+/// each wavelength (µm), each sample one band.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EmissionSpectrum {
@@ -340,8 +356,12 @@ mod tests {
         )
         .unwrap();
         let Kind::Fluorescence(p) = r.kind else { panic!("{:?}", r.kind) };
-        assert_eq!((p.dyes[0].body, p.dyes[0].quantum_yield, p.dyes[0].name.as_deref()), (5, 0.9, Some("FITC")));
-        assert_eq!(p.dyes[0].emission.weight, vec![1.0, 2.0]);
+        let d = &p.dyes.as_ref().unwrap()[0];
+        assert_eq!(
+            (d.body, d.quantum_yield, d.name.as_deref()),
+            (Some(5), Some(0.9), Some("FITC"))
+        );
+        assert_eq!(d.emission.as_ref().unwrap().weight, vec![1.0, 2.0]);
         assert_eq!(p.voxels.map(Voxels::counts), Some([8, 8, 2]));
         assert_eq!(p.emission_share, Some(0.25));
         let r = AnalysisRequest::from_json(
@@ -349,7 +369,26 @@ mod tests {
         )
         .unwrap();
         let Kind::Fluorescence(p) = r.kind else { panic!("{:?}", r.kind) };
-        assert_eq!((p.voxels.map(Voxels::counts), p.emission_share, p.dyes[0].name.as_deref()), (Some([4, 4, 4]), None, None));
+        assert_eq!((p.voxels.map(Voxels::counts), p.emission_share, p.dyes.unwrap()[0].name.as_deref()), (Some([4, 4, 4]), None, None));
+        // No dyes named: the scene's own. A pick names a body or a dye.
+        let bare = AnalysisRequest::from_json(r#"{"kind":"fluorescence"}"#).unwrap();
+        assert_eq!(bare.kind, Kind::Fluorescence(FluorescenceParams::default()));
+        let r = AnalysisRequest::from_json(
+            r#"{"kind":"fluorescence","params":{"dyes":[{"body":5},{"name":"EGFP"}]}}"#,
+        )
+        .unwrap();
+        let Kind::Fluorescence(p) = r.kind else {
+            panic!("{:?}", r.kind)
+        };
+        let picks = p.dyes.unwrap();
+        assert_eq!(
+            (
+                picks[0].body,
+                picks[0].quantum_yield.is_none(),
+                picks[1].name.as_deref()
+            ),
+            (Some(5), true, Some("EGFP"))
+        );
     }
 
     #[test]
@@ -369,7 +408,7 @@ mod tests {
         assert!(bad(r#"{"kind":"uniformity","params":{"detector":1,"cells":[4,4],"region":[[0,1],[0,1]]}}"#).contains("unknown field"));
         assert!(bad(r#"{"kind":"budget","params":{"perSource":true}}"#).contains("unknown field"));
         assert!(bad(r#"{"kind":"budget","params":{"bySource":1}}"#).contains("budget params"));
-        assert!(bad(r#"{"kind":"fluorescence"}"#).contains("fluorescence params"));
+        assert!(bad(r#"{"kind":"fluorescence","params":{"dyes":"all"}}"#).contains("fluorescence params"));
         assert!(bad(r#"{"kind":"fluorescence","params":{"dyes":[{"body":1,"qy":1}]}}"#).contains("unknown field"));
         assert!(bad(r#"{"kind":"fluorescence","params":{"dyes":[],"voxels":[1,2]}}"#).contains("fluorescence params"));
     }

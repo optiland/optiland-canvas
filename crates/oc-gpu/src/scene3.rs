@@ -20,7 +20,9 @@
 //! finite aperture masks, and area detectors. A zero-thickness surface's
 //! response scalars may be constant or tabulated in wavelength ([`Spectral32`],
 //! sampled exactly as the f64 kernel samples them), which is what beam
-//! splitters and dichroic filters need. Rejected, each with a named issue: an
+//! splitters and dichroic filters need. A body's bulk attenuation may be
+//! constant, or its dyes' summed `α(λ)` baked to one table that reads as the
+//! f64 sum does ([`dye_attenuation`]). Rejected, each with a named issue: an
 //! off-axis arc revolve, a curved-edge extrusion, tabulated volume absorption,
 //! and any body surface other than a symmetric dielectric or absorber.
 
@@ -155,6 +157,10 @@ pub struct GpuBody3 {
     pub dp: [f32; 6],
     /// Constant bulk attenuation, `mm⁻¹` (0 = none). Applied per world length.
     pub alpha_per_mm: f32,
+    /// Bulk attenuation that varies with wavelength, `mm⁻¹`, in place of
+    /// `alpha_per_mm` when present: a body's dyes, summed and baked by
+    /// [`dye_attenuation`] (held at its ends outside the table).
+    pub alpha_curve: Option<Spectral32>,
     /// The source object id, for diagnostics and capability parity.
     pub object: u64,
     /// The body's world box in the normalized frame, padded past f32
@@ -165,6 +171,15 @@ pub struct GpuBody3 {
 }
 
 impl GpuBody3 {
+    /// The bulk attenuation at `lambda_um`, `mm⁻¹`. Mirrors the shader's
+    /// `region_optics`.
+    pub fn alpha_at(&self, lambda_um: f32) -> f32 {
+        match &self.alpha_curve {
+            Some(c) => c.sample(lambda_um).unwrap_or(0.0),
+            None => self.alpha_per_mm,
+        }
+    }
+
     /// The refractive index at `lambda_um`. Mirrors the 2D compiler's dispersion.
     pub fn index(&self, lambda_um: f32) -> f32 {
         match self.disp {
@@ -695,12 +710,13 @@ fn compile_body(
                 .into(),
         );
     }
-    let alpha_per_mm = match &b.absorption {
-        AbsorptionModel::None => 0.0,
-        AbsorptionModel::Constant { alpha_per_mm } => *alpha_per_mm as f32,
+    let (alpha_per_mm, alpha_curve) = match &b.absorption {
+        AbsorptionModel::None => (0.0, None),
+        AbsorptionModel::Constant { alpha_per_mm } => (*alpha_per_mm as f32, None),
         AbsorptionModel::Tabulated { .. } => {
             return Err("tabulated volume absorption (not yet in the f32 preview)".into())
         }
+        AbsorptionModel::Dyes { .. } => (0.0, Some(dye_attenuation(&b.absorption)?)),
     };
 
     let mut gb = GpuBody3 {
@@ -717,11 +733,126 @@ fn compile_body(
         index_const: 1.0,
         dp: [0.0; 6],
         alpha_per_mm,
+        alpha_curve,
         object: b.common.id.0,
         bounds: normalized_bounds(&b.geometry.aabb_world(&b.common.transform), norm),
     };
     set_dispersion(&mut gb, &b.material, catalog)?;
     Ok(gb)
+}
+
+/// A body's dyes ([`AbsorptionModel::Dyes`]) for the preview: their summed
+/// attenuation `α(λ)`, `mm⁻¹`, as one f32 table.
+///
+/// The table holds every wavelength where a part of the sum changes slope (each
+/// curve's own samples) and, where a curve drops to zero past its end, a sample
+/// one f32 step outside that end. So linear interpolation of the table is the
+/// sum itself, as [`AbsorptionModel::sample`] gives it, at any wavelength, but
+/// within one f32 step of a curve's end; no launch wavelength is assumed, so a
+/// continuum source reads it as exactly as a line. Outside the table it holds
+/// its end values, which are the background's alone. A tabulated background
+/// read past its range under `Error` holds its end value there: the preview
+/// clamps where the f64 trace refuses.
+pub fn dye_attenuation(model: &AbsorptionModel) -> Result<Spectral32, String> {
+    let AbsorptionModel::Dyes { background, dyes } = model else {
+        return Err("not a dye absorption (not previewed)".into());
+    };
+    let bad = || "dye absorption with an invalid curve (not previewed)".to_string();
+    let valid = |xs: &[f64], ys: &[f64]| {
+        xs.len() >= 2
+            && xs.len() == ys.len()
+            && xs.iter().all(|x| x.is_finite() && *x > 0.0)
+            && xs.windows(2).all(|w| w[1] > w[0])
+    };
+    let up = |x: f32| f32::from_bits(x.to_bits() + 1);
+    let down = |x: f32| f32::from_bits(x.to_bits() - 1);
+    let mut nodes: Vec<f32> = Vec::new();
+    let mut add = |xs: &[f64], edges: bool| {
+        nodes.extend(xs.iter().map(|&x| x as f32));
+        if edges {
+            nodes.push(down(xs[0] as f32));
+            nodes.push(up(xs[xs.len() - 1] as f32));
+        }
+    };
+    for d in dyes {
+        let c = &d.absorption;
+        if !valid(&c.lambda_um, &c.value) {
+            return Err(bad());
+        }
+        add(&c.lambda_um, true);
+    }
+    let bg: Option<(&[f64], &[f64], OutOfRangePolicy)> = match background.as_deref() {
+        None | Some(AbsorptionModel::None) | Some(AbsorptionModel::Constant { .. }) => None,
+        Some(AbsorptionModel::Tabulated {
+            lambda_um,
+            alpha_per_mm,
+            out_of_range,
+            ..
+        }) => {
+            if !valid(lambda_um, alpha_per_mm) {
+                return Err(bad());
+            }
+            add(lambda_um, *out_of_range == OutOfRangePolicy::Zero);
+            Some((lambda_um, alpha_per_mm, *out_of_range))
+        }
+        Some(AbsorptionModel::Dyes { .. }) => return Err(bad()),
+    };
+    let bg_const = match background.as_deref() {
+        Some(AbsorptionModel::Constant { alpha_per_mm }) => *alpha_per_mm,
+        _ => 0.0,
+    };
+    nodes.sort_by(f32::total_cmp);
+    nodes.dedup();
+    if nodes.len() < 2 {
+        return Ok(Spectral32::Const(bg_const as f32));
+    }
+    let values: Vec<f32> = nodes
+        .iter()
+        .map(|&x| {
+            let bg = bg.map_or(bg_const, |(xs, ys, policy)| curve_at(xs, ys, x, policy));
+            let dyes: f64 = dyes
+                .iter()
+                .map(|d| {
+                    let c = &d.absorption;
+                    d.peak_alpha_per_mm()
+                        * curve_at(&c.lambda_um, &c.value, x, OutOfRangePolicy::Zero)
+                })
+                .sum();
+            (bg + dyes) as f32
+        })
+        .collect();
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err("dye absorption past the f32 range (not previewed)".into());
+    }
+    Ok(Spectral32::Table {
+        lambda: nodes,
+        values,
+        policy: OutOfRangePolicy::Clamp,
+    })
+}
+
+/// A validated f64 curve read at an f32 wavelength: inside its range as the
+/// f32 casts of its ends bound it, linear between the samples (the f64
+/// wavelength held to the f64 range); outside, zero under `Zero` and the end
+/// value otherwise.
+fn curve_at(xs: &[f64], ys: &[f64], x: f32, outside: OutOfRangePolicy) -> f64 {
+    let n = xs.len();
+    let (lo, hi) = (xs[0] as f32, xs[n - 1] as f32);
+    if x < lo || x > hi {
+        return match outside {
+            OutOfRangePolicy::Zero => 0.0,
+            _ if x < lo => ys[0],
+            _ => ys[n - 1],
+        };
+    }
+    let xf = (x as f64).clamp(xs[0], xs[n - 1]);
+    let i = xs
+        .partition_point(|&v| v <= xf)
+        .saturating_sub(1)
+        .min(n - 2);
+    let (x0, x1) = (xs[i], xs[i + 1]);
+    let f = if x1 > x0 { (xf - x0) / (x1 - x0) } else { 0.0 };
+    ys[i] + f * (ys[i + 1] - ys[i])
 }
 
 /// A world box in the normalized frame, padded by 1e-4 of the scene's scale

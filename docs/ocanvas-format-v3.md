@@ -4,8 +4,8 @@ Version 3 is version 2 ([ocanvas-format-v2.md](ocanvas-format-v2.md)) plus what
 real coatings need: a film catalogue with provenance, layers that name their
 catalogue entry, materials with a dispersion formula, a form, a source and a
 nominal value, a semi-infinite opaque substrate, and the fidelity profile the
-scene is traced under. Every addition is optional on read, so a version 3
-reader reads version 2 unchanged.
+scene is traced under; and, later, dyes in a body. Every addition is optional
+on read, so a version 3 reader reads version 2 unchanged.
 
 The browser saves version 3. `Scene3::to_json_v2` writes version 2 for older
 readers (the optikit-v2 vendored kernel among them) and returns what it could
@@ -203,6 +203,66 @@ wavelength and angle of incidence, with what the numbers mean:
 `from` is the side of the part a copy answers for: a surface carries one copy
 per side, `Front` and `Back`; a body face `Front` outside and `Back` inside.
 
+## Dyes in a body
+
+A body's `absorption` may be `Dyes`: a medium with dyes in it, each with its
+own data, so the tracer works out what each dye absorbs and emits.
+
+```json
+"absorption": { "Dyes": {
+  "background": { "Constant": { "alpha_per_mm": 0.0005 } },
+  "dyes": [
+    { "name": "EGFP", "source": "fpbase:egfp",
+      "concentration_um": 10.0, "epsilon_per_m_cm": 55900.0,
+      "absorption": { "lambda_um": [0.40, 0.45, 0.488, 0.52], "value": [0.1, 0.4, 1.0, 0.05] },
+      "quantum_yield": 0.6,
+      "emission": { "lambda_um": [0.50, 0.51, 0.52, 0.53], "value": [0.3, 1.0, 0.8, 0.4] } },
+    { "name": "eosin", "concentration_um": 2.0, "epsilon_per_m_cm": 90000.0,
+      "absorption": { "lambda_um": [0.48, 0.525, 0.56], "value": [0.2, 1.0, 0.1] } }
+  ]
+} }
+```
+
+The attenuation is
+
+`α(λ) = background(λ) + Σ_k ln 10 · ε_k · a_k(λ) · c_k`
+
+with `c_k` in mol/L and `α` in mm⁻¹ (the cm⁻¹ value over 10). At its peak a
+dye alone attenuates `ln 10 · ε · c / 10` per mm: 0.1287 per mm for 10 µM at
+ε 55,900 M⁻¹ cm⁻¹.
+
+| Field | Meaning |
+|---|---|
+| `background` | optional: what the medium itself absorbs, `Constant` or `Tabulated` (above). It never emits. Absent, nothing. |
+| `dyes[].name` | the dye's name, unique in the body |
+| `dyes[].source` | optional: where the data came from, for example `fpbase:egfp`. Provenance only. |
+| `dyes[].concentration_um` | µmol/L, at or above 0 |
+| `dyes[].epsilon_per_m_cm` | the molar extinction coefficient ε where `absorption` reads 1 (its peak), M⁻¹ cm⁻¹, above 0 |
+| `dyes[].absorption` | the relative absorption `a(λ) = ε(λ) / ε`: at least two samples, wavelengths strictly increasing, values at or above 0, not all 0; linear between samples, **zero outside them** |
+| `dyes[].quantum_yield` | optional: photons emitted per photon absorbed, in (0, 1]. Absent, the dye absorbs only (a stain). |
+| `dyes[].emission` | the relative photon spectrum of the emission, one band per sample (give an even grid; FPbase's curves are 1 nm): at least one sample, values at or above 0, not all 0. Given exactly when `quantum_yield` is. |
+
+**Shares.** Of the light the body absorbs at λ, dye `k` takes
+`α_k(λ) / α(λ)`; the background takes the rest and emits nothing.
+
+**Photon energy.** A dye that absorbs power `P` at `λ_abs` emits
+`QY · Σ(P · λ_abs) · Σ_i p_i / λ_i`, with `p` its emission spectrum normalized
+to sum 1: `QY` photons per photon, each of energy `hc/λ`. Its light leaves
+with the power spectrum `p_i / λ_i`, normalized. The `fluorescence` analysis
+([analysis.md](analysis.md)) reads the dyes with a quantum yield from the
+scene and applies both rules; `axial_throughput3` gives what each dye of a
+body absorbs.
+
+Only a body holds dyes: `env.ambient_absorption` refuses `Dyes`. Every rule in
+the table is checked on load and a break is refused with the body and the
+field (`object 7: absorption.dyes[0].epsilon_per_m_cm must be above 0 M⁻¹ cm⁻¹,
+not 0`). A build older than this variant refuses the whole scene: the app and
+the service must run one matched tracer build.
+
+The f32 preview traces a dye body with its summed `α(λ)` baked to a table on
+the curves' own wavelengths, which is exact at every wavelength but within one
+f32 step of the end of a curve.
+
 ## The opaque backing
 
 ```json
@@ -229,3 +289,4 @@ absorbed there. Lit from its film side only.
 | `adapt` on any other design | dropped | yes |
 | `MeasuredTable` | `ExplicitRt` of its unpolarized R and T at its first angle, refusing outside its wavelengths | yes |
 | `temperature_c`, `object_temperatures`, a material's `thermal` | dropped | yes |
+| a body's `Dyes` absorption | one `Tabulated` table of the summed `α(λ)`, sampled where any part changes slope and one step outside each end of a curve, so it attenuates exactly as the dyes do; the dyes' names, quantum yields and emission spectra dropped | yes |

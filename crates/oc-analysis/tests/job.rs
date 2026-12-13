@@ -14,7 +14,7 @@
 
 use oc_analysis::{AnalysisJob, AnalysisRequest};
 use oc_core::scene::Spectrum;
-use oc_core::scene3::{SamplingSequence, Scene3};
+use oc_core::scene3::{AngularDistribution3, SamplingSequence, Scene3, SpatialDistribution3};
 use oc_core::vec3::Vec3;
 use oc_trace::{TraceConfig3, TraceJob3};
 use serde_json::Value;
@@ -138,6 +138,28 @@ fn a_beam_that_lands_whole_reads_its_known_spot() {
         let (c, se) = (num(&l["centroidUv"][a]["value"]), num(&l["centroidUv"][a]["stderr"]));
         assert!(c.abs() < 5.0 * se + 1e-9, "centroid[{a}] {c} ± {se}");
     }
+    // Parallel rays focus nowhere.
+    assert!(l["bestFocusMm"].is_null(), "{}", l["bestFocusMm"]);
+}
+
+/// A point 50 mm before the face: every ray comes from it, so the spot is
+/// smallest there, 50 mm against the light, whatever rays a pass draws.
+#[test]
+fn a_point_source_is_where_the_spot_is_smallest() {
+    let mut scene = beam_scene(5.0, 12.0, 1, 1);
+    assert!(scene.set_first_source(
+        SpatialDistribution3::Point,
+        AngularDistribution3::UniformConeSolidAngle {
+            half_angle_rad: 0.1
+        },
+        1,
+        400,
+    ));
+    let r = run(&scene, r#"{"kind":"detectorStats","passes":16}"#, u64::MAX);
+    let f = &r["result"]["detectors"][0]["lines"][0]["bestFocusMm"];
+    let (v, se) = (num(&f["value"]), num(&f["stderr"]));
+    assert!((v + 50.0).abs() < 1e-6, "best focus {v} mm, want -50");
+    assert!(se < 1e-6, "stderr {se}: every pass has the same point");
 }
 
 /// A detector smaller than the beam catches `(face/beam)²` of it. Over many

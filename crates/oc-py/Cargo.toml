@@ -24,6 +24,8 @@ oc-core = { workspace = true, features = ["scene3"] }
 # The f64 reference tracer, serial (no rayon in the wheel): sequence extraction
 # traces exactly one launch ray, so parallel transport buys nothing here.
 oc-trace = { path = "../oc-trace", default-features = false, features = ["trace3"] }
+# `scene3_analysis` runs one `oc-analysis` job, serial, as the app's worker does.
+oc-analysis = { path = "../oc-analysis" }
 serde_json = { workspace = true }
 
 [dependencies.pyo3]

@@ -54,6 +54,7 @@ __all__ = [
     "scene3_sequence",
     "scene3_sequence_for_intent",
     "scene3_axial_throughput",
+    "scene3_analysis",
     "validate",
     "load",
     "save",
@@ -156,6 +157,19 @@ def scene3_axial_throughput(
             _as_ocanvas_json(scene), source_id, list(lambdas_um), revision
         )
     )
+
+
+def scene3_analysis(scene: Any, request: dict | str, revision: int = 0) -> dict:
+    """Run one analysis on ``scene`` to the end and return its result: the
+    envelope with ``kind``, ``revision``, ``fidelity``, ``sampling`` and
+    ``result``, as the app's ``analysisResultJSON`` gives it. ``request`` is
+    what the app's ``analysisBegin`` takes, for example
+    ``{"kind": "detectorStats", "rays": 50000, "passes": 16}``. The trace uses
+    the scene's own fidelity profile and ghost setting (none: no ghosts). The
+    Python lock is free while it traces, so threads can run analyses side by
+    side."""
+    text = request if isinstance(request, str) else json.dumps(request)
+    return json.loads(_native.scene3_analysis(_as_ocanvas_json(scene), text, revision))
 
 
 def scene3_sequence_for_intent(scene: Any, intent_id: int, revision: int = 0) -> dict:

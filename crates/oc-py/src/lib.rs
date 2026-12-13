@@ -13,6 +13,8 @@
 //! - [`scene3_sequence`] `.ocanvas` (v1 or v2) → `oc-seq3` axial-ray sequence
 //!   prescription for one source/detector pair — the 3D, trace-derived sibling
 //!   of [`scene_to_seq`]
+//! - [`scene3_analysis`] `.ocanvas` + an analysis request → the result of one
+//!   `oc-analysis` job, as the app's `analysisResultJSON` gives it
 //!
 //! Every entry point that takes a document reads it through
 //! [`oc_core::document::read_document`], so v1 and v2 are read the same way
@@ -231,6 +233,57 @@ fn scene3_axial_throughput(
     )
     .map(|rows| oc_trace::sequence3::throughput_json(&rows))
     .map_err(to_py_err)
+}
+
+/// Run one `oc-analysis` job (`request_json`: `{"kind", "rays", "passes",
+/// "params"}`, as the app's `analysisBegin` takes it) on an `.ocanvas`
+/// document to the end. Returns the result JSON, the same as the app's
+/// `analysisResultJSON`: `kind`, `revision`, `fidelity`, `sampling`, `result`.
+///
+/// The trace settings are the scene's own: its fidelity profile and its ghost
+/// setting (`fidelity.ghosts`; absent, no ghosts, as the app starts). The
+/// Python lock is free while the job traces, so threads can run jobs side by
+/// side.
+///
+/// Raises `ValueError` when the document does not parse, or for a request
+/// this build cannot run or this scene cannot answer (the message says why).
+#[pyfunction]
+#[pyo3(signature = (ocanvas_json, request_json, revision = 0))]
+fn scene3_analysis(
+    py: Python<'_>,
+    ocanvas_json: &str,
+    request_json: &str,
+    revision: u64,
+) -> PyResult<String> {
+    let (scene, _report) = read_document(ocanvas_json)
+        .and_then(Document::into_scene3)
+        .map_err(doc_err)?;
+    let request = oc_analysis::AnalysisRequest::from_json(request_json).map_err(to_py_err)?;
+    // The app's toggle, folded from the profile (`sync_ghosts_from_profile`).
+    let (ghosts, max_ghost) = match scene.fidelity.ghosts {
+        Some(g) if g > 0 => (true, g.min(8)),
+        _ => (false, 2),
+    };
+    let cfg = oc_trace::TraceConfig3 {
+        fidelity: oc_core::fidelity::FidelityProfile {
+            ghosts: None,
+            ..scene.fidelity
+        },
+        ghosts,
+        max_ghost_bounces: max_ghost,
+        max_depth: oc_trace::depth_for_scene3(&scene, ghosts, max_ghost),
+        bounds_mm: oc_trace::bounds_for_scene3(&scene),
+        revision,
+        ..oc_trace::TraceConfig3::default()
+    };
+    let mut job = oc_analysis::AnalysisJob::new(&scene, cfg, request).map_err(to_py_err)?;
+    let result = py.detach(move || {
+        while !job.step(u64::MAX) {}
+        job.result()
+    });
+    result
+        .map(|v| v.to_string())
+        .ok_or_else(|| to_py_err("the analysis gave no result"))
 }
 
 /// [`scene3_sequence`] for a declared primary-path intent: resolves the
@@ -528,6 +581,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scene3_sequence, m)?)?;
     m.add_function(wrap_pyfunction!(scene3_sequence_for_intent, m)?)?;
     m.add_function(wrap_pyfunction!(scene3_axial_throughput, m)?)?;
+    m.add_function(wrap_pyfunction!(scene3_analysis, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_rt, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_amplitudes, m)?)?;
     m.add_function(wrap_pyfunction!(thinfilm_indices, m)?)?;

@@ -18,6 +18,9 @@
 //!   it each catch the solid-angle share of the emission;
 //! - a dye absorbs only where its spectrum says: a source off its band
 //!   excites nothing;
+//! - no excitation, no dye light: a source that is off, one a stop blocks,
+//!   and one off the dyes' band leave every dye with nothing absorbed or
+//!   emitted and every detector with no dye light, exactly;
 //! - an emission filter that blocks the band leaves no emission at the
 //!   camera, while the excitation that leaks through is still read;
 //! - the emission converges on the analytic answer as the voxels are refined,
@@ -876,4 +879,110 @@ fn a_request_for_dyes_the_scene_cannot_give_is_refused() {
         r["result"]["emission"]["dyes"],
         serde_json::json!(["A", "old"])
     );
+}
+
+// ---------------------------------------------------------------------------
+// No excitation, no dye light
+// ---------------------------------------------------------------------------
+
+/// No excitation gives no dye light: a source that is off, a source an opaque
+/// stop blocks, and a source at a line the dyes do not absorb leave each dye
+/// of the scene with nothing absorbed and nothing emitted, no emission traced,
+/// and no dye light on any detector: zero with zero spread, not merely small.
+/// The scene is [`three_dye_slab`]'s; lit, both detectors see the light of
+/// both dyes, so the zeros are the physics and not a scene that sees nothing.
+#[test]
+fn no_excitation_gives_no_dye_light_on_any_detector() {
+    let req = r#"{"kind":"fluorescence","rays":16000,"passes":4}"#;
+    let (lit, _, camera, side) = three_dye_slab(1);
+    let r = run(&lit, req, u64::MAX);
+    let table = &r["result"]["emission"];
+    assert_eq!(table["dyes"], serde_json::json!(["A", "B"]));
+    let detectors: Vec<u64> = table["detectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_u64().unwrap())
+        .collect();
+    assert_eq!(detectors.len(), 2);
+    assert!(detectors.contains(&camera) && detectors.contains(&side));
+    for j in 0..2 {
+        for k in 0..2 {
+            let (f, se) = val(&table["flux"][j][k]);
+            assert!(
+                f > 0.0 && f > 3.0 * se,
+                "lit: dye {j} on detector {k}: {f} ± {se}"
+            );
+        }
+    }
+
+    let mut off = lit.clone();
+    off.sources[0].flux = 0.0;
+    let mut blocked = lit.clone();
+    let stop = blocked.add_aperture(Vec3::new(5.0, 0.0, 0.0), 0.2, 0.0);
+    let a = blocked
+        .apertures
+        .iter_mut()
+        .find(|a| a.common.id.0 == stop)
+        .unwrap();
+    // The opening off the beam, the mask across all of it.
+    a.common.transform.pos = Vec3::new(5.0, 20.0, 0.0);
+    a.shape.outer_extent = Some(oc_core::scene3::PlanarShape2::Disc { radius_mm: 60.0 });
+    let mut off_band = lit.clone();
+    off_band.sources[0].spectrum = Spectrum::Monochromatic(0.65);
+
+    for (what, s) in [
+        ("off", off),
+        ("blocked", blocked),
+        ("off the dyes' band", off_band),
+    ] {
+        let r = run(&s, req, u64::MAX);
+        let res = &r["result"];
+        let dyes = res["dyes"].as_array().unwrap();
+        assert_eq!(dyes.len(), 2, "{what}: the scene's dyes are still listed");
+        for d in dyes {
+            let name = &d["name"];
+            assert_eq!(val(&d["absorbed"]), (0.0, 0.0), "{what}: {name} absorbed");
+            assert_eq!(val(&d["emitted"]), (0.0, 0.0), "{what}: {name} emitted");
+            assert_eq!(d["emissionRays"], 0, "{what}: {name}");
+            for by in d["bySource"].as_array().unwrap() {
+                assert_eq!(val(&by["absorbed"]), (0.0, 0.0), "{what}: {name}");
+            }
+        }
+        assert_eq!(r["sampling"]["emission"]["rays"], 0, "{what}");
+        for key in ["flux", "signal"] {
+            for (j, row) in res["emission"][key].as_array().unwrap().iter().enumerate() {
+                for (k, cell) in row.as_array().unwrap().iter().enumerate() {
+                    assert_eq!(
+                        val(cell),
+                        (0.0, 0.0),
+                        "{what}: {key} of dye {j} on detector {k}"
+                    );
+                }
+            }
+        }
+        let all = res["detectors"].as_array().unwrap();
+        assert_eq!(all.len(), 2, "{what}");
+        for d in all {
+            for key in ["flux", "signal"] {
+                assert_eq!(
+                    val(&d["emission"][key]),
+                    (0.0, 0.0),
+                    "{what}: detector {}: dye {key}",
+                    d["detector"]
+                );
+            }
+        }
+        eprintln!(
+            "{what}: absorbed {} and {}, emission rays {}, dye light on detectors {:?}: {}",
+            dyes[0]["absorbed"]["value"],
+            dyes[1]["absorbed"]["value"],
+            r["sampling"]["emission"]["rays"],
+            detectors,
+            all.iter()
+                .map(|d| d["emission"]["flux"]["value"].to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }

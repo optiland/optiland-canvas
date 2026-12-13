@@ -100,10 +100,19 @@ pub enum ObjectRef3 {
     Source,
     Surface(usize),
     /// A closed body, and the patch of it that was hit (a tube's bore, its
-    /// outer wall, an end ring).
+    /// outer wall, an end ring), or [`ObjectRef3::BULK`].
     Body(usize, u64),
     Aperture(usize),
     Detector(usize),
+}
+
+impl ObjectRef3 {
+    /// The patch of a body's bulk absorption when the light did not come into
+    /// the body's material through a face of the body that it met: where the
+    /// body's face coincides with another body's and the event search met the
+    /// other first, after the light left a body nested in this one, or from a
+    /// launch or a surface inside it.
+    pub const BULK: u64 = u64::MAX;
 }
 
 /// What one object did to the light of one band
@@ -111,8 +120,10 @@ pub enum ObjectRef3 {
 ///
 /// Every watt the ledger removes is booked here once, against the object
 /// where it left the light: a mirror's absorption at the mirror, a stop's
-/// block at the stop, the bulk absorption on the way out of an object against
-/// that object, an escape or a culled branch against the object that sent the
+/// block at the stop, a body's bulk absorption against the body whose material
+/// took it (the highest-priority body that holds the path, §9.4), under the
+/// face the light came in by, or [`ObjectRef3::BULK`]; absorption in the
+/// ambient, an escape or a culled branch against the object that sent the
 /// branch on its way. Summed over every object and band, the removals are the
 /// [`EnergyLedger`]'s, so an object table that closes is the ledger's closure
 /// told object by object. `hits` and `incident` count what arrived, which

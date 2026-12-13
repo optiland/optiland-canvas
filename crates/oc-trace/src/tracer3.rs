@@ -1459,9 +1459,11 @@ fn trace_one(
             r.ledger.escaped += flux_end;
             r.terminations.record(TerminationReason::EscapedBounds);
             if cfg.object_ledger {
-                let b = book(r, cfg, w.from, w.lambda);
-                b.absorbed_volume += (w.flux() - flux_end).max(0.0);
-                b.escaped += flux_end;
+                let absorbed = (w.flux() - flux_end).max(0.0);
+                if absorbed > 0.0 {
+                    book(r, cfg, absorber(&w, here), w.lambda).absorbed_volume += absorbed;
+                }
+                book(r, cfg, w.from, w.lambda).escaped += flux_end;
             }
             continue;
         };
@@ -1469,11 +1471,12 @@ fn trace_one(
         let l = ev.t;
         let flux_at = w.flux() * beer_lambert(alpha, l);
         record_absorption(r, w.flux() - flux_at);
-        if cfg.object_ledger && w.flux() > flux_at {
-            book(r, cfg, w.from, w.lambda).absorbed_volume += w.flux() - flux_at;
-        }
         if w.flux() > flux_at {
-            deposit_segment(r, cfg, &w, alpha, l);
+            let absorber = absorber(&w, here);
+            if cfg.object_ledger {
+                book(r, cfg, absorber, w.lambda).absorbed_volume += w.flux() - flux_at;
+            }
+            deposit_segment(r, cfg, &w, absorber, alpha, l);
         }
         let opl_at = w.opl + n_here * l;
         push_segment(r, &w, ev.point, flux_at, opl_at);
@@ -1637,11 +1640,31 @@ fn after_interaction(
     b.numerical += l.numerical_loss - before.numerical_loss;
 }
 
+/// The object a segment's bulk absorption is booked against (§9.4): the body
+/// whose material the branch runs through (`here`, the highest-priority body
+/// that holds it), not the object whose face sent the branch on its way.
+/// Those are one body when the branch came in through that body's own face.
+/// They differ where faces coincide, since the face the event search meets
+/// first at a crossing is then whichever rounding puts nearest (the glass a
+/// dye layer touches, or the medium body of the layer's thickness that holds
+/// it), and where bodies nest (a branch that leaves a body runs on in the
+/// body around it). Such a branch, and one launched inside a body or sent on
+/// by a surface inside it, is booked against the body as a whole
+/// ([`ObjectRef3::BULK`]). In the ambient (`None`) the absorption stays with
+/// the object the branch left.
+fn absorber(w: &RayWork, here: Option<usize>) -> ObjectRef3 {
+    match (here, w.from) {
+        (Some(h), ObjectRef3::Body(i, _)) if i == h => w.from,
+        (Some(h), _) => ObjectRef3::Body(h, ObjectRef3::BULK),
+        (None, from) => from,
+    }
+}
+
 /// The bulk absorption of the segment `w` travelled before its event, `l` mm
 /// at `alpha` per mm, recorded in four steps when it ran inside a recorded
-/// body (the body it entered through).
-fn deposit_segment(r: &mut LocalResult, cfg: &TraceConfig3, w: &RayWork, alpha: f64, l: f64) {
-    let ObjectRef3::Body(i, _) = w.from else { return };
+/// body (`absorber`, the body whose material it ran through).
+fn deposit_segment(r: &mut LocalResult, cfg: &TraceConfig3, w: &RayWork, absorber: ObjectRef3, alpha: f64, l: f64) {
+    let ObjectRef3::Body(i, _) = absorber else { return };
     if !(cfg.deposit_bodies[0]..cfg.deposit_bodies[1]).contains(&i) {
         return;
     }
@@ -1650,7 +1673,7 @@ fn deposit_segment(r: &mut LocalResult, cfg: &TraceConfig3, w: &RayWork, alpha: 
         let (t0, t1) = (l * k as f64 / STEPS as f64, l * (k + 1) as f64 / STEPS as f64);
         let took = w.flux() * (beer_lambert(alpha, t0) - beer_lambert(alpha, t1));
         if took > 0.0 {
-            r.deposits.push(Deposit3 { object: w.from, point: w.ray.at(0.5 * (t0 + t1)), lambda_um: w.lambda, flux: took, layer: DepositLayer::Bulk });
+            r.deposits.push(Deposit3 { object: absorber, point: w.ray.at(0.5 * (t0 + t1)), lambda_um: w.lambda, flux: took, layer: DepositLayer::Bulk });
         }
     }
 }

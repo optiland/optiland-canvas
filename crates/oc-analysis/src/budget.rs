@@ -290,12 +290,13 @@ impl Part {
 }
 
 /// Book one row of trace `trace`'s object ledger under its part, and its face
-/// for a body.
+/// for a body. A body's bulk absorption of light that came in by none of its
+/// faces ([`ObjectRef3::BULK`]) is the body's, and no face's.
 fn book(parts: &mut BTreeMap<PartKey, Part>, by_source: bool, trace: usize, e: &ObjectEntry3) {
     let (key, face) = match e.object {
         ObjectRef3::Source => ((0, if by_source { trace } else { usize::MAX }), None),
         ObjectRef3::Surface(i) => ((1, i), None),
-        ObjectRef3::Body(i, patch) => ((2, i), Some(patch)),
+        ObjectRef3::Body(i, patch) => ((2, i), (patch != ObjectRef3::BULK).then_some(patch)),
         ObjectRef3::Aperture(i) => ((3, i), None),
         ObjectRef3::Detector(i) => ((4, i), None),
     };

@@ -1104,6 +1104,20 @@ impl TraceJob3 {
         (self.merged_rays + current, self.blocks.rays())
     }
 
+    /// The deposits recorded so far ([`TraceResult3::deposits`]), taken out
+    /// of the job: those of the blocks already added up, then those of the
+    /// block in hand. For a caller that bins them as the job goes, rather
+    /// than holding every deposit of a long trace until it finishes, as
+    /// [`TracePart3::take_deposits`] is for one block. Taken in any batches,
+    /// they come out in one order, the order the job traced them, which is
+    /// the order [`TraceJob3::finish`] would hold them in. The job's other
+    /// numbers do not change.
+    pub fn take_deposits(&mut self) -> Vec<Deposit3> {
+        let mut taken = std::mem::take(&mut self.merge.total.result.deposits);
+        taken.extend(self.part.take_deposits());
+        taken
+    }
+
     /// The segments recorded so far: a picture of the rays traced so far.
     pub fn segments_so_far(&self) -> usize {
         let current = if self.done() {
@@ -1224,6 +1238,9 @@ struct RayWork {
     /// look-ahead in [`trace_one`] decides the medium wherever containment can
     /// answer; this decides it where containment cannot.
     region: Option<usize>,
+    /// The launch ray's source, handed down to every branch, for the
+    /// segments and deposits it records. Transport never reads it.
+    source: Option<oc_core::id::SourceId>,
 }
 
 impl RayWork {
@@ -1387,6 +1404,7 @@ fn trace_one(
         from: ObjectRef3::Source,
         counted: 0,
         region: region_at(scene, objs, lr.ray.origin + medium_eps * lr.ray.dir, tol),
+        source: lr.source,
     });
 
     let mut branches = 0u64;
@@ -1528,7 +1546,7 @@ fn trace_one(
                     b.blocked += flux_at;
                 }
                 if cfg.deposit_apertures {
-                    r.deposits.push(Deposit3 { object: ObjectRef3::Aperture(ap), point: ev.point, lambda_um: w.lambda, flux: flux_at, layer: DepositLayer::Face });
+                    r.deposits.push(Deposit3 { object: ObjectRef3::Aperture(ap), point: ev.point, lambda_um: w.lambda, flux: flux_at, layer: DepositLayer::Face, source: w.source });
                 }
                 r.report.note_exact(PhysicsFeature::Aperture);
                 push_event(
@@ -1610,12 +1628,12 @@ fn after_interaction(
         if pending.is_empty() {
             let took = r.ledger.absorbed_surface - before.absorbed_surface;
             if took > 0.0 {
-                r.deposits.push(Deposit3 { object: obj, point, lambda_um: w.lambda, flux: took, layer: DepositLayer::Face });
+                r.deposits.push(Deposit3 { object: obj, point, lambda_um: w.lambda, flux: took, layer: DepositLayer::Face, source: w.source });
             }
         } else {
             for (layer, flux) in pending {
                 if flux > 0.0 {
-                    r.deposits.push(Deposit3 { object: obj, point, lambda_um: w.lambda, flux, layer });
+                    r.deposits.push(Deposit3 { object: obj, point, lambda_um: w.lambda, flux, layer, source: w.source });
                 }
             }
         }
@@ -1673,7 +1691,7 @@ fn deposit_segment(r: &mut LocalResult, cfg: &TraceConfig3, w: &RayWork, absorbe
         let (t0, t1) = (l * k as f64 / STEPS as f64, l * (k + 1) as f64 / STEPS as f64);
         let took = w.flux() * (beer_lambert(alpha, t0) - beer_lambert(alpha, t1));
         if took > 0.0 {
-            r.deposits.push(Deposit3 { object: absorber, point: w.ray.at(0.5 * (t0 + t1)), lambda_um: w.lambda, flux: took, layer: DepositLayer::Bulk });
+            r.deposits.push(Deposit3 { object: absorber, point: w.ray.at(0.5 * (t0 + t1)), lambda_um: w.lambda, flux: took, layer: DepositLayer::Bulk, source: w.source });
         }
     }
 }
@@ -1735,6 +1753,7 @@ fn push_segment(r: &mut LocalResult, w: &RayWork, b: Vec3, flux_end: f64, opl1: 
             ghost: w.ghost,
             tir: w.from_tir,
         },
+        source: w.source,
     });
 }
 
@@ -3265,6 +3284,7 @@ fn spawn(
         // zero-thickness surface has the same medium on both sides (§6.6), and
         // a body's interaction sets each child's side after it.
         region: parent.region,
+        source: parent.source,
     });
     Some(path_id)
 }
@@ -3324,6 +3344,7 @@ fn continue_probe(
             from: w.from,
             counted: w.counted,
             region: w.region,
+            source: w.source,
         });
     }
 }

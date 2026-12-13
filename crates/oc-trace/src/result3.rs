@@ -61,6 +61,10 @@ pub struct Segment3 {
     pub path_id: PathId,
     pub parent_path_id: Option<PathId>,
     pub flags: SegmentFlags,
+    /// The source of the launch ray this segment descends from
+    /// ([`LaunchRay3::source`]); `None` when that ray named none. For a
+    /// picture that tells the sources apart. Transport never reads it.
+    pub source: Option<SourceId>,
 }
 
 /// One recorded detector hit (§9.7).
@@ -174,6 +178,11 @@ pub struct Deposit3 {
     pub flux: f64,
     /// Which part of the object took it.
     pub layer: DepositLayer,
+    /// The source of the launch ray whose light it was
+    /// ([`LaunchRay3::source`]); `None` when that ray named none. So one
+    /// trace of every source tells what each put where. Transport never
+    /// reads it.
+    pub source: Option<SourceId>,
 }
 
 /// Which part of an object a deposit is in (coating-fidelity spec CF-04).

@@ -822,3 +822,129 @@ detector.
   halving cutting the bias, and under the noise from 16 voxels along the bar
   (the table above); end-on, the job reads the kernel's four deposit points.
 - Each bad request throws and keeps nothing; the same behind `analysisBegin`.
+
+## Dye light in the live view
+
+Not an analysis: a picture of the light the dyes emit, drawn with the
+settled 3D view. Its numbers are the `fluorescence` analysis above.
+
+```text
+setDyeLight(on)     the switch; off by default
+dyeLight()          -> the switch
+traceWorld3D()      -> the direct segments, then the dye light's
+traceWorld3DTags()  -> one tag per segment of the last traceWorld3D buffer
+dyeLightJSON()      -> the dyes and light sources the tags count, and what
+                       the dye light of the last traceWorld3D did
+```
+
+With the switch on, `traceWorld3D` gives the direct segments exactly as
+with it off, then the dye light's segments in the same eleven floats
+`[ax, ay, az, bx, by, bz, r, g, b, flux, flags]`, coloured by wavelength,
+with flags bit 3 (value 8) set; TIR (2) and ghost (4) keep their meaning.
+`traceWorld3DTags` gives one `u32` per segment, in the buffer's order: bits
+0–15 the index of its light source in the scene's `sources` (`0xFFFF` when
+unknown); bits 16–31 0 for direct light, and for dye light the index of the
+dye in `dyeLightJSON().dyes` plus 1. For dye light the light source is the
+one that excited the dye.
+
+```json
+{"on": true,
+ "dyes": [{"index": 0, "body": 26, "name": "EGFP", "source": "fpbase:egfp"},
+          {"index": 1, "body": 26, "name": "DAPI", "source": "fpbase:dapi-default"}],
+ "sources": [{"index": 0, "id": 23}],
+ "rays": 2164, "segments": 45127, "ms": 23.6,
+ "notes": ["dye \"DAPI\" in body 26 absorbed no light",
+           "730 branches of dye light stop at the picture's limit of 32 interactions"]}
+```
+
+`on` says whether the last `traceWorld3D` drew the dye light; `dyes` are
+the dyes that fluoresce (`body` the id of the body that holds the dye,
+`source` where its data came from) and `sources` the scene's light sources,
+each in the order the tags count them; `rays` the dye rays traced,
+`segments` the dye segments drawn, `ms` what the dye light took (binning and
+tracing); `notes` short facts: a dye that absorbed no light, a light source
+that excites no dye, a dye without a quantum yield, no dye that fluoresces
+in the scene. With the switch off, `on` is false, the lists are the scene's
+and the rest is zero or empty.
+
+**How.** There is no second excitation trace. With the switch on, the
+settled trace itself (the f64 reference) records where the bodies with a dye
+that fluoresces absorb, and each deposit names its light source, so one
+trace of every source tells what each puts into each dye. The deposits are
+binned as the trace goes, so a long trace holds none of them. The first
+`traceWorld3D` after it emits each (light source, dye) pair's absorption by
+the rule of `fluorescence`, from the same code (`oc_analysis::emission`):
+the dye's share `α_k / α` of each deposit, one point source per lit voxel
+at the centroid of its absorption, over 4π, with the dye's power spectrum
+and power `quantumYield · Σ(P · λ_abs) · Σ_i p_i / λ_i`. A few thousand rays
+of it are traced, and the dye light is kept with the reference.
+
+**The picture's choices** (`oc_analysis::dye_light`):
+
+- 2048 dye rays a frame in all, shared over the pairs by the power each
+  emits, and over a pair's lit voxels by power, at least one each.
+- 12 voxels along the longest side of a dye body's box, the other sides in
+  proportion, at least one: one voxel across a thin layer. Coarser than the
+  analysis's 16 a side, which only moves where in its voxel the light
+  starts.
+- At most 32 interactions for a dye ray (never more than the scene's own
+  depth): light emitted in a thin layer under a cover glass is held there by
+  total internal reflection and would zig-zag to the depth limit. A note
+  counts the branches stopped there.
+- A floor of its own: a dye segment is drawn when its flux is at least
+  1e-5 of the brightest dye segment's. Dye light is a thousandth of the
+  excitation or less, so the direct light's floor (1e-5 of the brightest
+  direct segment) would drop all of it. The flux in the buffer is the true
+  flux, that dim beside the direct light: a view scales it on its own.
+- The dye light's trace reads no detector, so each detector of its scene
+  has one cell: a camera's pixel map, cloned into each of a trace's 64
+  blocks, costs more than the rays, and no path depends on it.
+
+**What it is not.** Every detector number (`detectorResultJSON`, the hits,
+the maps) stays direct light only. The drag preview (`traceWorld3DFast`,
+the GPU preview) and the 2D projection (`traceProjected3D`) draw no dye
+light. No absorbed light gives no dye light: a light source that is off,
+blocked, or outside the dye's absorption band puts nothing in, and a dye
+without a quantum yield (a stain) emits nothing.
+
+**The reference it comes from.** The switch moves no revision. Turning it
+off never traces again. Turning it on after a reference traced with it off
+traces that reference again, to record what the dyes absorb; its numbers
+come out the same, to the bit. `referenceBegin` with the switch on begins a
+trace that records them, and `referenceStep` bins them 4096 rays at a time;
+a trace begun with the switch off is not dropped when it goes on. A
+reference a pool of workers added up holds no deposits, so with the switch
+on `traceWorld3D` traces it again, whole, in its worker.
+
+**Cost.** Native, release, one fresh process per trace, median of 7: the
+sample try scene (one LED of 512 rays, EGFP and DAPI in a 10 µm layer under
+a cover glass, a 1024 × 683 camera) 199 ms off and 223 ms on, of which the
+dye light 24 ms; with a second light source, 365 and 396 ms; with no dyes,
+the same off and on; the try scene at 65,536 rays, 3.85 s and 3.97 s, with
+9 MB more at the peak. The settled trace's time in that scene is mostly the
+camera's pixel map.
+
+### What is checked
+
+- With the switch off, `traceWorld3D` gives the buffer the build before the
+  switch gave, byte for byte (on the three timing scenes); with it on, the
+  first segments are that buffer, and the rest carry flag 8 and their tags.
+  Off again draws the off buffer without tracing again; on again draws the
+  dye light it kept. A reference stepped in batches of 37 rays gives the
+  picture a whole trace gives, to the bit, and the same scene twice the
+  same buffer and tags.
+- What a dye absorbed of a light source is the kernel's deposit in its body
+  from that source traced alone, to the bit; two dyes in one body take
+  `α_k / α` of it; one emission line at 520 nm emits
+  `quantumYield · absorbed · 0.488 / 0.52`, and a spectrum
+  `quantumYield · absorbed · 0.488 · Σ p_i / λ_i`, each at its own
+  wavelengths.
+- Two light sources split the tags of the direct light and of the dye light
+  each excites; a third off the dye's band excites nothing and a note says
+  so.
+- A source off the band, one a stop blocks, one with no flux, a stain, and
+  a scene with no dye give no dye segments, and the notes say why.
+- Dye light far dimmer than the floor of the direct light is drawn; light
+  held in a plate by total internal reflection stops at 32 interactions.
+- `detectorResultJSON` is the same with the switch on and off, and the drag
+  preview draws no dye light.

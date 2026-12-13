@@ -13,7 +13,11 @@
 //! - each block's object ledger, read in place before the merge, adds up to
 //!   the merged trace's, row by row, to the bit;
 //! - each block's deposits, taken out before the merge, are the merged
-//!   trace's deposits in order, and a merge of taken parts holds none;
+//!   trace's deposits in order, and a merge of taken parts holds none; so
+//!   are a job's, taken out as it goes in batches of any size;
+//! - every segment and deposit names the source of the launch ray it came
+//!   from, ghosts included: a source's share of a trace of all sources is
+//!   what it traces alone;
 //! - the nearest-first walk that passes over boxes beyond the nearest hit
 //!   finds the events the brute-force search finds, to the bit, on every
 //!   design in the gallery, with ghosts on the smaller ones.
@@ -586,4 +590,98 @@ fn a_blocks_deposits_taken_out_are_the_merged_ones_in_order() {
     assert!(merged.deposits.is_empty(), "the merge holds none");
     // Nothing else moved.
     assert_eq!(numbers(&merged), numbers(&run(&scene, on, usize::MAX)));
+}
+
+/// A job's deposits, taken out as it goes in batches of any size, are the
+/// deposits the finished job holds, in order; it then holds none, and no
+/// other number moved.
+#[test]
+fn a_jobs_deposits_taken_as_it_goes_are_the_finished_ones_in_order() {
+    let mut scene = design("cemented-achromat");
+    for b in &mut scene.bodies {
+        b.absorption = oc_core::scene3::AbsorptionModel::Constant { alpha_per_mm: 0.05 };
+    }
+    let on = TraceConfig3 {
+        deposit_bodies: [0, scene.bodies.len()],
+        ..cfg(&scene, true)
+    };
+    let whole = run(&scene, on, usize::MAX);
+    assert!(!whole.deposits.is_empty(), "the absorbing lens takes light");
+    for batch in [1, 37, usize::MAX] {
+        let mut job = TraceJob3::new(scene.clone(), on);
+        let mut taken = Vec::new();
+        while !job.step(batch) {
+            taken.extend(job.take_deposits());
+        }
+        taken.extend(job.take_deposits());
+        assert!(job.take_deposits().is_empty(), "taken once");
+        assert_eq!(taken, whole.deposits, "batches of {batch}");
+        let rest = job.finish();
+        assert!(rest.deposits.is_empty(), "the job holds none");
+        assert_eq!(numbers(&rest), numbers(&whole), "batches of {batch}");
+    }
+}
+
+/// Every segment and deposit names the source of the launch ray its light
+/// came from, ghosts included: what each source of a trace of all of them
+/// recorded is what that source traced alone records. A launch ray that
+/// names no source leaves them unnamed. Naming them moves no number.
+#[test]
+fn segments_and_deposits_name_the_source_their_light_came_from() {
+    let mut scene = design("cemented-achromat");
+    for b in &mut scene.bodies {
+        b.absorption = oc_core::scene3::AbsorptionModel::Constant { alpha_per_mm: 0.05 };
+    }
+    assert!(scene.sources.len() > 1);
+    let on = TraceConfig3 {
+        deposit_bodies: [0, scene.bodies.len()],
+        ..cfg(&scene, true)
+    };
+    let all = run(&scene, on, usize::MAX);
+    assert!(all.segments.iter().any(|s| s.flags.ghost), "ghosts carry it too");
+    let bits = |segs: &[Segment3]| {
+        let r = TraceResult3 {
+            segments: segs.to_vec(),
+            ..all.clone()
+        };
+        segments(&r)
+    };
+    for src in &scene.sources {
+        let mut alone = scene.clone();
+        alone.sources = vec![src.clone()];
+        let one = run(&alone, on, usize::MAX);
+        assert!(!one.segments.is_empty() && !one.deposits.is_empty());
+        assert!(one.segments.iter().all(|s| s.source == Some(src.id)));
+        let mine: Vec<Segment3> = all
+            .segments
+            .iter()
+            .filter(|s| s.source == Some(src.id))
+            .copied()
+            .collect();
+        assert_eq!(bits(&mine), bits(&one.segments), "source {}: segments", src.id.0);
+        let deposits: Vec<_> = all
+            .deposits
+            .iter()
+            .filter(|d| d.source == Some(src.id))
+            .copied()
+            .collect();
+        assert_eq!(deposits, one.deposits, "source {}: deposits", src.id.0);
+    }
+    let mut rays = launch_from_scene(&scene);
+    for r in &mut rays {
+        r.source = None;
+    }
+    let unnamed = trace3(&scene, &rays, &on);
+    assert!(unnamed.segments.iter().all(|s| s.source.is_none()));
+    assert!(unnamed.deposits.iter().all(|d| d.source.is_none()));
+    // `trace3` may add in parallel, in any order: the same up to rounding.
+    let named = trace3(&scene, &launch_from_scene(&scene), &on);
+    for (a, b) in [
+        (unnamed.ledger.escaped, named.ledger.escaped),
+        (unnamed.ledger.detected_incident, named.ledger.detected_incident),
+        (unnamed.ledger.absorbed_volume, named.ledger.absorbed_volume),
+    ] {
+        assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0), "{a} vs {b}");
+    }
+    assert_eq!(unnamed.segments.len(), named.segments.len());
 }

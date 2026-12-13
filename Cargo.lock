@@ -648,6 +648,7 @@ dependencies = [
 name = "oc-py"
 version = "0.0.1"
 dependencies = [
+ "oc-analysis",
  "oc-core",
  "oc-trace",
  "pyo3",
